@@ -32,7 +32,7 @@ No mod in this repo has a required dependency on any other mod (in this repo or 
 
 - `spaces-plus`: without `space-menu`, opens Herdr's `menu` (`{ tab: "space", target: { id } }`); without `space-pin`, `ensurePinTabs` does not create a placeholder. Re-checks every 5 s.
 - `space-menu`: without `space-pin`, hides **Pin space** (keeps **Unpin** for already-pinned spaces) and does not create a placeholder; without `worktree-plus`, opens Herdr's `worktree` (same props).
-- `new-menu-plus`: without `worktree-plus`, opens Herdr's `worktree`.
+- `new-menu-plus`: without `worktree-plus`, opens Herdr's `worktree`. When the caller passes `splitGroup: true`, the menu shows **Add Split Group to the Right** for the configured `file-editor-group` layout block.
 - `changes-plus`: without `git-graph`, hides the Git Graph button. Re-checks every 5 s.
 
 Icons come only from the mod's own folder or from shipped mods (`workspace-chrome`, `pane`); never from another custom mod. Follow the same pattern when adding a new integration.
