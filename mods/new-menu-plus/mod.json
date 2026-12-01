@@ -1,6 +1,6 @@
 {
   "name": "new-menu-plus",
-  "version": "0.1.1",
+  "version": "0.3.0",
   "title": "New Menu Plus",
   "description": "New tab menu that starts terminals and agents in the space's folder",
   "place": "none",
