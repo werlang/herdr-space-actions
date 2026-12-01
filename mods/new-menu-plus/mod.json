@@ -8,5 +8,6 @@
     "kind": "popup",
     "width": 250,
     "height": 512
-  }
+  },
+  "terminalGroups": true
 }

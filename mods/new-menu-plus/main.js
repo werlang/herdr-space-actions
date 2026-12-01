@@ -65,6 +65,18 @@ export default class NewMenuPlus extends View {
       cx.notify();
     });
   }
+  /** Send session creation to the selected group, keeping keyboard and mouse actions identical. */
+  startTab(space, folder, agent, rightGroup) {
+    const request = { space: space?.id, ...(folder ? { folder } : {}), ...(agent ? { name: agent.name, argv: agent.run } : {}) };
+    if (!rightGroup) {
+      run("tab.new", request);
+      return;
+    }
+    if (!space) return;
+    const requests = shared("tabs.rightGroupRequests") ?? [];
+    setShared("tabs.rightGroupRequests", [...requests, { ...request, name: agent?.name ?? "Terminal" }]);
+  }
+
   row(id, icon, name, action, hint = "", enabled = true) {
     const t = theme();
     return h_flex().id(id).h(31).px(9).gap(10).rounded(7).items_center().flex_none()
@@ -77,7 +89,8 @@ export default class NewMenuPlus extends View {
     const space = spaces().find(s => s.active);
     const folder = spaceFolder(space);
     const splitGroup = props()?.splitGroup === true;
-    const extraRow = Number(splitGroup);
+    const rightGroup = props()?.rightGroup === true;
+    const extraRow = Number(splitGroup || rightGroup);
     const byName = (a, b) => (a.name ?? "").localeCompare(b.name ?? "");
     const installed = this.agents.filter(a => a.installed).sort(byName);
     const choices = [...installed, ...this.agents.filter(a => !a.installed).sort(byName).slice(0, 2)];
@@ -88,20 +101,20 @@ export default class NewMenuPlus extends View {
         if (e.key === "t" || e.key === "T") {
           setShared("new-menu.open", null);
           closeOverlay(props().overlay);
-          run("tab.new", { space: space?.id, ...(folder ? { folder } : {}) });
+          this.startTab(space, folder, null, rightGroup);
           return;
         }
         const agent = /^[1-9]$/.test(e.key) ? installed[Number(e.key) - 1] : null;
         if (!agent) return;
         setShared("new-menu.open", null);
         closeOverlay(props().overlay);
-        run("tab.new", { name: agent.name, space: space?.id, ...(folder ? { folder } : {}), argv: agent.run });
+        this.startTab(space, folder, agent, rightGroup);
       })
-      .child(this.row("terminal", svg("icons/shell.svg").size(14), "Terminal", () => run("tab.new", { space: space?.id, ...(folder ? { folder } : {}) }), "T"))
+      .child(this.row("terminal", svg("icons/shell.svg").size(14), "Terminal", () => this.startTab(space, folder, null, rightGroup), "T"))
       .child(div().px(9).pt(8).pb(4).text_size(11).text_color(t.dim).child("Start an agent"))
       .child(v_flex().flex_1().min_h(0).overflow_y_scrollbar()
         .children(choices.map((a, i) => this.row(a.key, a.tint ? svg(a.icon).size(14).text_color(t.foreground) : image(a.icon).size(14), a.name,
-          () => run("tab.new", { name: a.name, space: space?.id, ...(folder ? { folder } : {}), argv: a.run }), a.installed ? (i < 9 ? String(i + 1) : "") : "not installed", a.installed)))
+          () => this.startTab(space, folder, a, rightGroup), a.installed ? (i < 9 ? String(i + 1) : "") : "not installed", a.installed)))
         .when(this.agents.length === 0, el => el.child(div().px(9).py(6).text_color(t.dim).child(this.failed ? "Could not load agents" : "Checking installed agents…"))))
       .child(div().h(1).mx(4).my(5).bg(t.border))
       .when(splitGroup, (element) => element.child(this.row(
@@ -109,6 +122,12 @@ export default class NewMenuPlus extends View {
         svg("mods/new-menu-plus/split-right.svg").size(14),
         "Add Split Group to the Right",
         () => run("layout.show", { id: props()?.splitGroupId ?? "file-editor-group" }),
+      )))
+      .when(rightGroup, (element) => element.child(this.row(
+        "open-group-file",
+        svg("mods/files/file.svg").size(14),
+        "Open File…",
+        () => openOverlay({ mod: "file-editor", kind: "popup", width: 420, height: 520, props: { fileGroupPicker: true } }),
       )))
       .child(this.row("space", div().w(14).child("+"), "New space", () => run("space.new"), shortcut("space.new")))
       .child(this.row("worktree", svg("mods/workspace-chrome/branch.svg").size(14), "New worktree…", () => openOverlay({ mod: this.worktree, kind: "dialog", width: 460, height: 280, props: { space: space?.id, folder, action: "new" } }), "", Boolean(space)))
