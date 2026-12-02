@@ -166,3 +166,7 @@ This repo is an app-mod repo. To share it on `herdr.dev/mods`:
 - keep `RECIPE.md` and `preview.png`;
 - add the topic `herdr-mod`;
 - make the repository public.
+
+## License
+
+MIT © 2026 [Pablo Werlang](https://github.com/werlang). See [`LICENSE`](LICENSE).
