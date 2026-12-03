@@ -6,8 +6,9 @@
 // menu, sort from the header, drag to reorder in manual order.
 
 import { View, div, svg } from "gpui-kit";
-import { v_flex, h_flex } from "gpui-base";
+import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { spaces, machines, panes, run, openOverlay, closeOverlay, props, exec, hc, theme, shared, setShared, watchFolder, window, layout, nextCommand, appHome, readTextFile } from "herdr";
+import { matchingSpaces } from "./search.js";
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -162,6 +163,15 @@ export default class Spaces extends View {
     this.born = {};
     this.pressed = null;
     this.over = null;
+    // Header search: a field in place of the title, filtering rows by name.
+    this.searching = false;
+    this.query = "";
+    this.searchFocused = false;
+    this.searchInput = InputState.new({ placeholder: "Filter spaces" });
+    this.searchInput.on("change", (_e, cx) => { this.query = this.searchInput.value(); cx.notify(); });
+    this.searchInput.on("focus", (_e, cx) => { this.searchFocused = true; cx.notify(); });
+    this.searchInput.on("blur", (_e, cx) => { this.searchFocused = false; cx.notify(); });
+    this.handle = cx.focus_handle();
     this.machines = [];
     this.pendingPins = new Set();
     /** @type {Record<string, boolean>} which OPTIONAL_MODS are installed */
@@ -453,6 +463,26 @@ export default class Spaces extends View {
     });
   }
 
+  // The header search: opening it clears any previous query and focuses the
+  // field; closing it clears the filter and hands the keyboard back to the list.
+  openSearch(cx) {
+    this.searching = true;
+    this.query = "";
+    this.searchInput.set_value("");
+    cx.notify();
+    this.searchInput.focus();
+    // The field mounts on the next frame; ask again once it is on screen.
+    cx.timer.after(50, () => { if (this.searching) this.searchInput.focus(); });
+  }
+
+  closeSearch(cx) {
+    this.searching = false;
+    this.query = "";
+    this.searchInput.set_value("");
+    this.handle.focus();
+    cx.notify();
+  }
+
   menu(w) {
     // A popup is as tall as its items; height is only the most.
     if (this.mods["space-menu"]) openOverlay({ mod: "space-menu", kind: "popup", width: 240, height: 320, props: { space: w.id } });
@@ -518,8 +548,9 @@ export default class Spaces extends View {
   // Spaces in order, each worktree space moved under its main checkout's. With
   // a sort other than manual, the top-level rows and each repo's worktrees are
   // ordered by that key; the repo row borrows its worktrees' numbers so a dirty
-  // or blocked worktree lifts the whole repo into view.
-  ordered() {
+  // or blocked worktree lifts the whole repo into view. `query` keeps only the
+  // spaces whose name matches, plus the main checkout of a matching worktree.
+  ordered(query = "") {
     const sp = spaces(), ps = panes();
     const ready = (w) => this.shown.has(w.id) || where(w, ps) in this.git || Date.now() - (this.born[w.id] ??= Date.now()) > 1500;
     for (const w of sp) if (!this.shown.has(w.id) && ready(w)) this.shown.add(w.id);
@@ -564,12 +595,18 @@ export default class Spaces extends View {
       if (sort.id !== "manual") kids.sort(cmp);
       kids.forEach((k, n) => out.push({ ...k, tree: n === kids.length - 1 ? "└─" : "├─" }));
     }
-    return out;
+    return matchingSpaces(out, query);
   }
 
-  // The rows, under a header per machine once one isn't this computer.
-  grouped(t, collapsed) {
-    const rows = this.ordered();
+  // The rows, under a header per machine once one isn't this computer. While a
+  // search is active, groups with no match disappear, folding is ignored, and
+  // the local computer keeps no header of its own.
+  grouped(t, collapsed, query = "") {
+    const rows = this.ordered(query);
+    const searching = Boolean(query.trim());
+    if (searching && !rows.length) {
+      return [div().id("space-no-match").px(10).py(10).text_size(12).text_color(t.dim).child(`No spaces match "${query.trim()}"`)];
+    }
     const draw = (r) => (collapsed ? this.compact(r, t) : this.row(r, t));
     const remote = [...new Set([...rows.map(r => r.w.machine).filter(Boolean), ...this.machines.map(m => m.name), ...Object.keys(this.reconnecting)])].sort();
     const loading = m => {
@@ -582,11 +619,12 @@ export default class Spaces extends View {
     const machineNames = [null, ...remote];
     return machineNames.flatMap((m) => {
       const mine = rows.filter((r) => (r.w.machine ?? null) === m);
+      if (searching && !mine.length) return [];
       const repair = this.reconnecting[m];
       const machine = this.machines.find(k => k.name === m) ?? repair?.machine;
       const connected = !m || machine?.state === "connected";
       const rebuilt = this.rebuilt(machine) || !!repair;
-      const folded = this.folded.has(m);
+      const folded = !searching && this.folded.has(m);
       const head = h_flex().id(`machine-${m ?? "local"}`).h(26).flex_none().px(collapsed ? 2 : 8).gap(7).items_center().text_size(11).text_color(t.dim)
         .cursor_pointer().hover(s => s.bg(t.hover))
         .on_click((_e, cx) => {
@@ -613,7 +651,9 @@ export default class Spaces extends View {
         .on_click(() => run("space.new", { machine: m ?? "" }))
         .child(svg("mods/workspace-chrome/plus.svg").size(12)).when(!collapsed, el => el.child("New space there"));
       if (!collapsed && rebuilt) return [head];
-      return [head, ...(folded ? [] : mine.length ? mine.map(draw) : [loading(m) ? loadingRow(m) : empty])];
+      const body = folded ? [] : mine.length ? mine.map(draw) : [loading(m) ? loadingRow(m) : empty];
+      if (searching && m === null) return body;
+      return [head, ...body];
     });
   }
 
@@ -754,6 +794,8 @@ export default class Spaces extends View {
     const t = theme();
     if (props()?.sortMenu) return this.sortMenu(t);
     const collapsed = narrow();
+    const searching = !collapsed && this.searching;
+    const query = searching ? this.query : "";
     const sort = sortOf();
     this.sortId = sort.id;
     if (sort.id !== "manual") {
@@ -783,17 +825,37 @@ export default class Spaces extends View {
     }
     if (locsChanged) setShared("spaces.pinned_locations", pinnedLocs);
     return v_flex().size_full().min_h(0).bg(t.chrome).text_size(13)
-      .child(h_flex().h(31).pl(16).pr(10).items_center().justify_between().text_size(11.5).text_color(t.dim)
-        .when(!collapsed, el => el.child("Spaces"))
+      .track_focus(this.handle)
+      .on_key_down((e, cx) => {
+        if (e.key === "escape" && this.searching) {
+          this.closeSearch(cx);
+          cx.stop_propagation();
+        }
+      })
+      .child(h_flex().h(31).pl(searching ? 10 : 16).pr(10).items_center().justify_between().text_size(11.5).text_color(t.dim)
+        .when(searching, el => el.child(h_flex().flex_1().min_w(0).h(24).pl(7).pr(2).gap(6).items_center().rounded(6)
+          .border_1().border_color(this.searchFocused ? t.accent : t.input).bg(t.background)
+          .on_mouse_down("left", () => this.searchInput.focus())
+          .child(svg("mods/workspace-chrome/search.svg").size(12).flex_none().text_color(t.muted))
+          .child(div().flex_1().min_w(0).h_full().child(Input.new(this.searchInput).h_full().text_size(12).text_color(t.foreground)))))
+        .when(!searching, el => el.child("Spaces"))
         .child(h_flex().flex_none().gap(2).items_center()
-          .when(!collapsed, el => el.child(div().id("space-sort").size(26).flex_none().flex().items_center().justify_center().rounded(6).text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground))
+          .when(!collapsed && !searching, el => el.child(div().id("space-search").size(26).flex_none().flex().items_center().justify_center().rounded(6).text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground))
+            .on_click((_e, cx) => this.openSearch(cx))
+            .tooltip("Search spaces")
+            .child(svg("mods/workspace-chrome/search.svg").size(14))))
+          .when(!collapsed && !searching, el => el.child(div().id("space-sort").size(26).flex_none().flex().items_center().justify_center().rounded(6).text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground))
             .on_click(() => openOverlay({ mod: "spaces-plus", kind: "popup", width: 240, height: 268, props: { sortMenu: true } }))
             .tooltip(`Sort spaces: ${sort.label}${pinnedFirst() && sort.id !== "manual" ? " · pinned first" : ""}`)
             .child(svg(`mods/workspace-chrome/${sort.icon}.svg`).size(14))))
-          .child(div().id("space-new").size(26).flex_none().flex().items_center().justify_center().rounded(6).hover(s => s.bg(t.hover).text_color(t.foreground))
-            .on_click(() => run("space.new")).child(svg("mods/workspace-chrome/plus.svg").size(14)))))
+          .when(!searching, el => el.child(div().id("space-new").size(26).flex_none().flex().items_center().justify_center().rounded(6).hover(s => s.bg(t.hover).text_color(t.foreground))
+            .on_click(() => run("space.new")).child(svg("mods/workspace-chrome/plus.svg").size(14))))
+          .when(searching, el => el.child(div().id("space-search-close").size(26).flex_none().flex().items_center().justify_center().rounded(6).text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground))
+            .on_click((_e, cx) => this.closeSearch(cx))
+            .tooltip("Close search (Esc)")
+            .child(svg("mods/workspace-chrome/x.svg").size(13))))))
       .child(v_flex().flex_1().min_h(0).px(8).pb(14).overflow_y_scrollbar().mode("always")
         .on_mouse_up("left", (_e, cx) => { this.pressed = null; cx.notify(); })
-        .children(this.grouped(t, collapsed)));
+        .children(this.grouped(t, collapsed, query)));
   }
 }

@@ -8,6 +8,7 @@ Right-click a **space** in Herdr's sidebar for extra actions and turn your space
 - **Fixed project locations** — running `cd` inside terminals does not change the space's project directory or git status.
 - **Git status inline** — view branch name, a status color on the space name (merge conflicts, unpushed commits, local changes), and push/pull commit arrows directly under each space row.
 - **Smart sorting** — sort spaces by manual order, alphabetical, priority (blocked/idle/done agents), uncommitted changes, unpushed commits, or last activity.
+- **Search** — click the magnifier in the header and type to filter the list by space name; matching worktrees keep their main checkout row as context.
 - **Context synchronization** — clicking an agent in `agents-plus` automatically selects that agent's space; `changes-plus` keeps diffs focused on the space repo; `new-menu-plus` launches new terminals and agents directly in the space root.
 
 The menu preserves existing space capabilities: Rename, New worktree / Open worktree / Remove worktree, and Close.
@@ -38,6 +39,12 @@ The **Spaces** header has a sort button that opens a popup with:
 Below the modes, **Keep pinned spaces first** keeps pinned spaces at the top of any sorted mode. It is stored in `shared("spaces.pinned_first")` and has no effect on manual order, where dragging stays in charge. A repository row also counts as pinned when one of its worktrees is pinned.
 
 The choice is stored in `shared("spaces.sort")` and persisted. Sorting is visual: it never calls `space.move`, so `cmd+1..9`, `space.next`, and `space.prev` keep following Herdr's model order. Worktrees stay nested under their main checkout; the main row aggregates worktree numbers so an urgent worktree lifts its whole repository into view.
+
+## Searching the spaces list
+
+The **Spaces** header has a magnifier button. Clicking it replaces the title with a text field and focuses it; typing filters the list by space name (case-insensitive) as you go. A matching worktree keeps its main checkout row above it, so the tree row never appears without its repository. Machine groups with no match disappear, and folding is ignored while the filter is active.
+
+Close the field with the **×** button or `Escape`; both clear the query and restore the full list. The sort and new-space buttons hide while the field is open to leave it room, and a narrow sidebar rail shows no search button.
 
 ## Pin behavior
 

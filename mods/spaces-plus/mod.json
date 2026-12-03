@@ -1,8 +1,8 @@
 {
   "name": "spaces-plus",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "title": "Spaces Plus",
-  "description": "Spaces list with inline Git status, sorting, worktrees, and pinned spaces",
+  "description": "Spaces list with inline Git status, sorting, search, worktrees, and pinned spaces",
   "place": "none",
   "cloned_from": {
     "name": "spaces",

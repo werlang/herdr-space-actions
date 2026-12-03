@@ -2,7 +2,7 @@
 
 Source of truth for the Herdr **space** actions plugin:
 
-- `mods/spaces-plus` — clone of `spaces` that opens `space-menu` on right-click, shows the pin icon, shows under each space the branch, merge/unpushed/dirty color on the space name, and push/pull commit arrows, and sorts the list via the header button (alphabetical, priority, uncommitted changes, unpushed commits, or last activity).
+- `mods/spaces-plus` — clone of `spaces` that opens `space-menu` on right-click, shows the pin icon, shows under each space the branch, merge/unpushed/dirty color on the space name, and push/pull commit arrows, sorts the list via the header button (alphabetical, priority, uncommitted changes, unpushed commits, or last activity), and filters it from the header search.
 - `mods/changes-plus` — clone of the `changes` panel that reads the pinned space's fixed location: shows changes for the pinned project and the Git Graph button opens the graph in the same project, even if a terminal ran `cd` into another repository. Follows space switches immediately, even when the new space has no focused terminal.
 - `mods/agents-plus` — clone of the `agents` panel: lists agents and regular terminals in the same sections (Needs you, Done, Working, Idle) or grouped by space, with an All/Agents/Terminals filter; a terminal shows its running command and idle shells fold into an "N idle shells" row. Clicking a row (including a sub-agent) selects the space before showing the pane, so the project in the spaces list and the Changes/Files panels follow along. Chat View (a mod pane in the same tab) keeps the selected terminal's agent: `focused().agent` does not apply to mod panes, so `selection.js` resolves the tab's terminal agent.
 - `mods/space-menu` — menu with **Pin space / Unpin space**, **Open in VS Code**, **Open in Finder/Explorer** (per OS), Rename, worktree, and Close.
@@ -56,6 +56,10 @@ Below the modes, the **Keep pinned spaces first** toggle keeps pinned spaces at 
 
 The chosen mode is stored in `shared("spaces.sort")`. Sorting is visual only: it does not call `space.move`, so `cmd+1..9`, `space.next`, and `space.prev` keep the model order. Worktrees stay nested under the main checkout; the main row aggregates its worktrees (highest priority, sum of changes/commits, most recent activity), so an urgent worktree bubbles up with its repo. Drag-to-reorder appears only in manual mode.
 
+## Searching spaces
+
+The same header has a magnifier button that swaps the title for a focused text field. Typing filters rows by space name (case-insensitive): the matching lives in `mods/spaces-plus/search.js` as pure logic (`matchingSpaces`), which keeps a matching worktree's main checkout row above it as context. While filtering, machine groups with no match are hidden, folding is ignored, and the local machine keeps no group header. The sort and new-space buttons hide to give the field room. `×` or `Escape` closes the field, clears the query, and focuses the panel again; a narrow sidebar rail hides the button. The field is `InputState`/`Input` from `gpui-base`, created in `init` with the panel's own focus handle (`cx.focus_handle()`).
+
 ## Rule: always update Herdr's live folder
 
 Herdr loads mods from `~/.config/herdr-app/mods/<name>`. After **any** change here:
@@ -68,7 +72,7 @@ The script copies `spaces-plus`, `changes-plus`, `space-menu`, `space-pin`, `new
 
 ## Tests
 
-Agent list selection lives in `mods/agents-plus/selection.js` (pure logic, no `herdr` imports):
+Agent list selection lives in `mods/agents-plus/selection.js`, and the spaces header search filter in `mods/spaces-plus/search.js` (pure logic, no `herdr` imports):
 
 ```sh
 node --test test/
