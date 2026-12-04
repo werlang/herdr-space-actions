@@ -9,6 +9,7 @@ import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { spaces, machines, panes, run, openOverlay, closeOverlay, props, exec, hc, theme, shared, setShared, watchFolder, window, layout, nextCommand, appHome, readTextFile } from "herdr";
 import { matchingSpaces } from "./search.js";
+import { createActivityTracker } from "./activity.js";
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -95,7 +96,7 @@ const SORTS = [
   { id: "priority", label: "Priority", icon: "circle-check", tip: "Blocked, idle, done, then everything else" },
   { id: "dirty", label: "Uncommitted changes", icon: "square-pen", tip: "Most uncommitted files first" },
   { id: "unpushed", label: "Unpushed commits", icon: "git-branch", tip: "Most commits to push first" },
-  { id: "activity", label: "Last activity", icon: "clock", tip: "Most recent state change first" },
+  { id: "activity", label: "Last activity", icon: "clock", tip: "Most recent terminal, tab, agent, or git activity first" },
 ];
 const sortOf = () => SORTS.find((s) => s.id === shared("spaces.sort")) ?? SORTS[0];
 // Keep pinned spaces above the rest in every sorted mode. Manual order is left
@@ -117,9 +118,6 @@ const GIT_STATES = [
   { key: "untracked", one: "untracked file", many: "untracked files" },
 ];
 const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
-// A tab's changed_at is when something in it last changed state; the newest tab
-// is the space's last activity. Tabs with nothing yet stay at 0.
-const activeAt = (w) => Math.max(0, ...(w.tabs ?? []).map((tab) => tab.changed_at ?? 0));
 
 // A space speaks up only when something in it needs you.
 export function glyph(status) {
@@ -181,6 +179,8 @@ export default class Spaces extends View {
     this.reconnecting = readJSON("machines.reconnecting", {}, isObject);
     for (const state of Object.values(this.reconnecting)) state.busy = false;
     this.folded = new Set(readJSON("machines.folded", [], Array.isArray));
+    this.activity = createActivityTracker(readJSON("spaces.activity", {}, isObject));
+    this.trackActivity(spaces(), panes(), Date.now());
     this.refreshMachines(cx);
     cx.timer.every(15000, cx => this.refreshMachines(cx));
     // `git status` walks the whole tree, on another machine a process there:
@@ -203,15 +203,24 @@ export default class Spaces extends View {
     });
   }
 
+  trackActivity(sp, ps, now) {
+    const gitBySpace = {};
+    for (const s of sp) gitBySpace[s.id] = this.git[where(s, ps)] ?? null;
+    if (!this.activity.update(sp, ps, gitBySpace, now)) return false;
+    try { localStorage.setItem("spaces.activity", JSON.stringify(this.activity.data())); } catch {}
+    return true;
+  }
+
   checkNew(cx) {
     const now = Date.now();
     const sp = spaces();
     const ps = panes();
     this.ensurePinTabs(sp, ps);
+    const activityChanged = this.trackActivity(sp, ps, now);
     for (const s of sp) if (!this.shown.has(s.id)) this.born[s.id] ??= now;
     const due = this.due(now, sp, ps);
     if (due.size) this.refreshGit(due, cx);
-    if (sp.some((s) => !this.shown.has(s.id))) cx.notify();
+    if (sp.some((s) => !this.shown.has(s.id)) || (activityChanged && sortOf().id === "activity")) cx.notify();
   }
 
   /**
@@ -569,7 +578,7 @@ export default class Spaces extends View {
       if (sort.id === "priority") key.set(r, Math.max(rankOf(r.w), ...kids.map((k) => rankOf(k.w))));
       else if (sort.id === "dirty") key.set(r, changesOf(r.g) + kids.reduce((n, k) => n + changesOf(k.g), 0));
       else if (sort.id === "unpushed") key.set(r, unpushedOf(r.g) + kids.reduce((n, k) => n + unpushedOf(k.g), 0));
-      else if (sort.id === "activity") key.set(r, Math.max(activeAt(r.w), ...kids.map((k) => activeAt(k.w))));
+      else if (sort.id === "activity") key.set(r, Math.max(this.activity.at(r.w), ...kids.map((k) => this.activity.at(k.w))));
       else if (sort.id === "name") key.set(r, r.w.name.toLocaleLowerCase());
       else key.set(r, r.i);
     }
