@@ -10,7 +10,7 @@ import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { spaces, machines, panes, run, openOverlay, closeOverlay, props, exec, hc, theme, shared, setShared, watchFolder, window, layout, nextCommand, appHome, readTextFile } from "herdr";
 import { matchingSpaces } from "./search.js";
 import { createActivityTracker } from "./activity.js";
-import { readDocPins, reconcilePins, writeDocPinsCas, toDocId, toSharedId } from "./pin-sync.js";
+import { readDocPins, reconcilePins, writeDocPinsCas, applyCommittedDocChanges, toDocId, toSharedId } from "./pin-sync.js";
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -438,7 +438,10 @@ export default class Spaces extends View {
         id: docIdOf(change.id),
         pinned: change.pinned,
       }));
-      await writeDocPinsCas((req) => this.hcRpc(req, machine), rawChanges);
+      const written = await writeDocPinsCas((req) => this.hcRpc(req, machine), rawChanges);
+      if (written?.ok) {
+        state.lastSynced = applyCommittedDocChanges(state.lastSynced, result.docChanges);
+      }
     }
   }
 

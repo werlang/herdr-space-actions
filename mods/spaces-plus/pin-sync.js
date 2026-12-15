@@ -156,6 +156,23 @@ export function applyPinsToDoc(doc, pinChanges) {
 }
 
 /**
+ * Advance the last-synced baseline after a doc write committed `docChanges`.
+ * Applies each `{ id, pinned }` change (`add` when pinned, `delete` when not)
+ * to a fresh Set so the next reconcile treats our own write as agreed.
+ * @param {Iterable<string> | null | undefined} lastSyncedPinned
+ * @param {Iterable<{ id: string, pinned: boolean }> | null | undefined} docChanges
+ * @returns {Set<string>}
+ */
+export function applyCommittedDocChanges(lastSyncedPinned, docChanges) {
+  const next = toSet(lastSyncedPinned);
+  for (const change of normalizePinChanges(docChanges)) {
+    if (change.pinned) next.add(change.id);
+    else next.delete(change.id);
+  }
+  return next;
+}
+
+/**
  * Reconcile a machine's document pins, local shared pins, and the last
  * synchronized baseline without feedback loops.
  *

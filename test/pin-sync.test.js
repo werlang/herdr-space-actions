@@ -1,6 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
+  applyCommittedDocChanges,
   applyPinsToDoc,
   readDocPins,
   reconcilePins,
@@ -182,6 +183,28 @@ describe("applyPinsToDoc", () => {
   });
 });
 
+describe("applyCommittedDocChanges", () => {
+  it("returns a new Set with committed pins added and unpins deleted", () => {
+    const lastSynced = new Set(["sp1", "sp2"]);
+    const next = applyCommittedDocChanges(lastSynced, [
+      { id: "sp1", pinned: false },
+      { id: "sp3", pinned: true },
+      { id: "sp2", pinned: true },
+    ]);
+    assert.notEqual(next, lastSynced);
+    assert.deepEqual([...lastSynced], ["sp1", "sp2"]);
+    assert.deepEqual([...next], ["sp2", "sp3"]);
+  });
+
+  it("degrades cleanly on null or malformed inputs", () => {
+    assert.deepEqual([...applyCommittedDocChanges(null, undefined)], []);
+    const base = new Set(["sp1"]);
+    const same = applyCommittedDocChanges(base, [null, { id: "", pinned: true }, { id: "sp1", pinned: "no" }]);
+    assert.notEqual(same, base);
+    assert.deepEqual([...same], ["sp1"]);
+  });
+});
+
 describe("reconcilePins", () => {
   it("migrates existing desktop pins when the doc field never existed", async () => {
     const spaceIds = new Set(["sp1"]);
@@ -298,6 +321,194 @@ describe("reconcilePins", () => {
     assert.equal(unpinWrite.ok, true);
     assert.equal(server.doc.spaces[0]["spaces-plus"].pinned, false);
     assert.equal(server.doc.spaces[0]["spaces-plus"].keep, "yes");
+  });
+
+  it("rapid Unpin -> Pin within the poll window pushes pinned: true and does not revert shared", async () => {
+    const spaceIds = new Set(["sp1"]);
+    const server = createDocServer({
+      spaces: [
+        {
+          id: "sp1",
+          name: "alpha",
+          folder: "/tmp",
+          tabs: [],
+          "spaces-plus": { pinned: true, keep: "yes" },
+        },
+      ],
+    });
+    // Baseline: both sides agree sp1 is pinned.
+    let sharedPinned = new Set(["sp1"]);
+    let lastSynced = new Set(["sp1"]);
+
+    // 1. User unpins; sync round writes pinned: false and advances lastSynced.
+    sharedPinned = new Set();
+    const unpinRead = readDocPins(server.doc);
+    const unpinResult = reconcilePins({
+      docPinned: unpinRead.pinned,
+      docExplicit: unpinRead.explicit,
+      sharedPinned,
+      lastSyncedPinned: lastSynced,
+      spaceIds,
+    });
+    assert.equal(unpinResult.sharedChanged, false);
+    assert.deepEqual(unpinResult.docChanges, [{ id: "sp1", pinned: false }]);
+    lastSynced = new Set(unpinResult.nextLastSyncedPinned);
+    const unpinWrite = await writeDocPinsCas(server.rpc, unpinResult.docChanges);
+    assert.equal(unpinWrite.ok, true);
+    lastSynced = applyCommittedDocChanges(lastSynced, unpinResult.docChanges);
+    assert.deepEqual([...lastSynced], []);
+    assert.equal(server.doc.spaces[0]["spaces-plus"].pinned, false);
+
+    // 2. Within 2 s user pins again (shared = {sp1}); stale baseline would treat
+    //    our own pinned: false write as an external unpin and revert shared.
+    sharedPinned = new Set(["sp1"]);
+    const rePinRead = readDocPins(server.doc);
+    const rePinResult = reconcilePins({
+      docPinned: rePinRead.pinned,
+      docExplicit: rePinRead.explicit,
+      sharedPinned,
+      lastSyncedPinned: lastSynced,
+      spaceIds,
+    });
+    assert.equal(rePinResult.sharedChanged, false);
+    assert.deepEqual([...rePinResult.sharedPinned], ["sp1"]);
+    assert.deepEqual(rePinResult.docChanges, [{ id: "sp1", pinned: true }]);
+    const rePinWrite = await writeDocPinsCas(server.rpc, rePinResult.docChanges);
+    assert.equal(rePinWrite.ok, true);
+    assert.equal(server.doc.spaces[0]["spaces-plus"].pinned, true);
+    assert.equal(server.doc.spaces[0]["spaces-plus"].keep, "yes");
+    lastSynced = applyCommittedDocChanges(rePinResult.nextLastSyncedPinned, rePinResult.docChanges);
+    assert.deepEqual([...lastSynced], ["sp1"]);
+
+    // 3. A following poll is a read-only no-op.
+    const settleRead = readDocPins(server.doc);
+    const settled = reconcilePins({
+      docPinned: settleRead.pinned,
+      docExplicit: settleRead.explicit,
+      sharedPinned,
+      lastSyncedPinned: lastSynced,
+      spaceIds,
+    });
+    assert.equal(settled.sharedChanged, false);
+    assert.deepEqual(settled.docChanges, []);
+    assert.deepEqual([...settled.sharedPinned], ["sp1"]);
+  });
+
+  it("rapid Pin -> Unpin within the poll window pushes pinned: false and does not re-pin shared", async () => {
+    const spaceIds = new Set(["sp1"]);
+    const server = createDocServer({
+      spaces: [
+        {
+          id: "sp1",
+          name: "alpha",
+          folder: "/tmp",
+          tabs: [],
+          "spaces-plus": { pinned: false, keep: "yes" },
+        },
+      ],
+    });
+    // Baseline: both sides agree sp1 is unpinned.
+    let sharedPinned = new Set();
+    let lastSynced = new Set();
+
+    // 1. User pins; sync round writes pinned: true and advances lastSynced.
+    sharedPinned = new Set(["sp1"]);
+    const pinRead = readDocPins(server.doc);
+    const pinResult = reconcilePins({
+      docPinned: pinRead.pinned,
+      docExplicit: pinRead.explicit,
+      sharedPinned,
+      lastSyncedPinned: lastSynced,
+      spaceIds,
+    });
+    assert.equal(pinResult.sharedChanged, false);
+    assert.deepEqual(pinResult.docChanges, [{ id: "sp1", pinned: true }]);
+    lastSynced = new Set(pinResult.nextLastSyncedPinned);
+    const pinWrite = await writeDocPinsCas(server.rpc, pinResult.docChanges);
+    assert.equal(pinWrite.ok, true);
+    lastSynced = applyCommittedDocChanges(lastSynced, pinResult.docChanges);
+    assert.deepEqual([...lastSynced], ["sp1"]);
+    assert.equal(server.doc.spaces[0]["spaces-plus"].pinned, true);
+
+    // 2. Within 2 s user unpins; stale baseline would treat our own pinned: true
+    //    write as an external pin and re-pin shared.
+    sharedPinned = new Set();
+    const unPinRead = readDocPins(server.doc);
+    const unPinResult = reconcilePins({
+      docPinned: unPinRead.pinned,
+      docExplicit: unPinRead.explicit,
+      sharedPinned,
+      lastSyncedPinned: lastSynced,
+      spaceIds,
+    });
+    assert.equal(unPinResult.sharedChanged, false);
+    assert.deepEqual([...unPinResult.sharedPinned], []);
+    assert.deepEqual(unPinResult.docChanges, [{ id: "sp1", pinned: false }]);
+    const unPinWrite = await writeDocPinsCas(server.rpc, unPinResult.docChanges);
+    assert.equal(unPinWrite.ok, true);
+    assert.equal(server.doc.spaces[0]["spaces-plus"].pinned, false);
+    assert.equal(server.doc.spaces[0]["spaces-plus"].keep, "yes");
+    lastSynced = applyCommittedDocChanges(unPinResult.nextLastSyncedPinned, unPinResult.docChanges);
+    assert.deepEqual([...lastSynced], []);
+
+    // 3. A following poll is a read-only no-op.
+    const settleRead = readDocPins(server.doc);
+    const settled = reconcilePins({
+      docPinned: settleRead.pinned,
+      docExplicit: settleRead.explicit,
+      sharedPinned,
+      lastSyncedPinned: lastSynced,
+      spaceIds,
+    });
+    assert.equal(settled.sharedChanged, false);
+    assert.deepEqual(settled.docChanges, []);
+    assert.deepEqual([...settled.sharedPinned], []);
+  });
+
+  it("failed doc write leaves lastSynced unchanged so the next poll retries the push", async () => {
+    const spaceIds = new Set(["sp1"]);
+    const server = createDocServer(
+      {
+        spaces: [
+          { id: "sp1", name: "alpha", folder: "/tmp", tabs: [], "spaces-plus": { pinned: true } },
+        ],
+      },
+      { conflicts: 100 },
+    );
+    const sharedPinned = new Set();
+    const lastSynced = new Set(["sp1"]);
+
+    const pins = readDocPins(server.doc);
+    const result = reconcilePins({
+      docPinned: pins.pinned,
+      docExplicit: pins.explicit,
+      sharedPinned,
+      lastSyncedPinned: lastSynced,
+      spaceIds,
+    });
+    assert.equal(result.sharedChanged, false);
+    assert.deepEqual(result.docChanges, [{ id: "sp1", pinned: false }]);
+
+    let nextLastSynced = new Set(result.nextLastSyncedPinned);
+    const written = await writeDocPinsCas(server.rpc, result.docChanges);
+    assert.equal(written.ok, false);
+    assert.equal(written.changed, false);
+    if (written?.ok) nextLastSynced = applyCommittedDocChanges(nextLastSynced, result.docChanges);
+    // Baseline stays pinned: the write never landed.
+    assert.deepEqual([...nextLastSynced], ["sp1"]);
+    assert.equal(server.doc.spaces[0]["spaces-plus"].pinned, true);
+
+    // Next poll still sees the user's local unpin and pushes it again.
+    const retryPins = readDocPins(server.doc);
+    const retry = reconcilePins({
+      docPinned: retryPins.pinned,
+      docExplicit: retryPins.explicit,
+      sharedPinned,
+      lastSyncedPinned: nextLastSynced,
+      spaceIds,
+    });
+    assert.equal(retry.sharedChanged, false);
+    assert.deepEqual(retry.docChanges, [{ id: "sp1", pinned: false }]);
   });
 
   it("doc edit from Whistl mirrors into shared in both directions", () => {
