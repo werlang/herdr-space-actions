@@ -48,7 +48,10 @@ Close the field with the **×** button or `Escape`; both clear the query and res
 
 ## Pin behavior
 
-Pinning writes the space id to `shared("spaces.pinned")`, locks its location into `shared("spaces.pinned_locations")`, and adds a **New tab** placeholder backed by `space-pin`. It is not a terminal: it is a small New tab screen with Terminal and installed-agent shortcuts (`T`/Enter, `1`–`9`). If every terminal and agent in the space closes, the placeholder tab is still there, so the space remains. The sidebar row shows a pin icon while it is pinned.
+Pinning stores the authoritative state in the core `herdr-app` document under each space object as `"spaces-plus": { "pinned": true | false }` and mirrors it with `shared("spaces.pinned")`. `spaces-plus` polls each active machine every 2 s via `exec` + `hc connect` (and writes immediately on local pin toggles with CAS), locks the space's location into `shared("spaces.pinned_locations")`, and adds a **New tab** placeholder backed by `space-pin`. It is not a terminal: it is a small New tab screen with Terminal and installed-agent shortcuts (`T`/Enter, `1`–`9`). If every terminal and agent in the space closes, the placeholder tab is still there, so the space remains. The sidebar row shows a pin icon while it is pinned.
+
+- **Desktop without Whistl:** when the `"spaces-plus"` field has never existed on a space, `spaces-plus` falls back to `shared("spaces.pinned")` so local pinning behaves identically.
+- **Whistl without `spaces-plus`:** `herdr-app` preserves unknown per-space fields across writes and restarts, so Whistl's space pins keep syncing through the `herdr-app` document; the desktop simply does not render the pin icon or placeholder tab (degraded, no data loss).
 
 After pinning, the space's location is fixed: running `cd` in terminals inside the space does not change its tracked location, git repo, branch status, or VS Code target folder. Only unpinned spaces follow terminal `cd`.
 
@@ -97,7 +100,7 @@ Install all seven for the full feature, or only the ones you want: no mod here n
 
 | Mod | Without its optional companion |
 |---|---|
-| `spaces-plus` | no `space-menu`: right-click opens Herdr's own menu · no `space-pin`: pinned spaces keep their folder and order, but no placeholder tab |
+| `spaces-plus` | no `space-menu`: right-click opens Herdr's own menu · no `space-pin`: pinned spaces keep their folder and order, but no placeholder tab · without `spaces-plus` installed, `herdr-app` preserves `"spaces-plus"` fields so Whistl pins still work (desktop sidebar just omits pins) |
 | `space-menu` | no `space-pin`: **Pin space** is hidden (Unpin still shows for spaces pinned earlier) · no `worktree-plus`: Herdr's own worktree dialog |
 | `new-menu-plus` | no `worktree-plus`: Herdr's own worktree dialog |
 | `changes-plus` | no [`git-graph`](https://github.com/werlang/herdr-git-graph): the Git Graph button is hidden |

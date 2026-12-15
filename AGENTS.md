@@ -30,7 +30,7 @@ After creating or selecting the placeholder, the visible `space-pin` instance re
 
 No mod in this repo has a required dependency on any other mod (in this repo or another). Every integration is optional: the mod checks `mods/<name>/mod.json` in the live folder (`readTextFile(`${appHome()}/mods/<name>/mod.json`)`) and, if the other mod is absent, falls back to Herdr's built-in equivalent or hides the feature:
 
-- `spaces-plus`: without `space-menu`, opens Herdr's `menu` (`{ tab: "space", target: { id } }`); without `space-pin`, `ensurePinTabs` does not create a placeholder. Re-checks every 5 s.
+- `spaces-plus`: without `space-menu`, opens Herdr's `menu` (`{ tab: "space", target: { id } }`); without `space-pin`, `ensurePinTabs` does not create a placeholder. Re-checks every 5 s. Without `spaces-plus` installed on a desktop paired with Whistl, `herdr-app` preserves unknown per-space fields (including `"spaces-plus"`), so Whistl pins continue working in a degraded mode (the desktop sidebar does not show pins).
 - `space-menu`: without `space-pin`, hides **Pin space** (keeps **Unpin** for already-pinned spaces) and does not create a placeholder; without `worktree-plus`, opens Herdr's `worktree` (same props).
 - `new-menu-plus`: without `worktree-plus`, opens Herdr's `worktree`. When the caller passes `splitGroup: true`, the menu shows **Add Split Group to the Right** for the configured `file-editor-group` layout block.
 - `changes-plus`: without `git-graph`, hides the Git Graph button. Re-checks every 5 s.
@@ -72,7 +72,7 @@ The script copies `spaces-plus`, `changes-plus`, `space-menu`, `space-pin`, `new
 
 ## Tests
 
-Agent list selection lives in `mods/agents-plus/selection.js`, and the spaces header search filter in `mods/spaces-plus/search.js` (pure logic, no `herdr` imports):
+Agent list selection lives in `mods/agents-plus/selection.js`, the spaces header search filter in `mods/spaces-plus/search.js`, and space pin document reconciliation in `mods/spaces-plus/pin-sync.js` (pure logic, no `herdr` imports):
 
 ```sh
 node --test test/
@@ -110,7 +110,9 @@ Herdr's original `spaces`, `agents`, and `changes` remain untouched.
 
 ## Pin
 
-State is stored in `shared("spaces.pinned")` and `shared("spaces.pinned_locations")`. When pinning, the mod freezes the space's location at that moment and creates a `New tab` tab using the `space-pin` mod; it is what remains when all terminals/agents close. Terminals running `cd` inside a pinned space do not alter its location or git branch/status; only unpinned spaces follow terminal `cd`. When unpinning, the placeholder tab is closed and the space resumes following terminal `cd`. The menu's **Close** item still closes the space explicitly.
+Pin state uses the core `herdr-app` document as the single source of truth via `"spaces-plus": { "pinned": true | false }` inside each space object (preserving any unknown keys inside `"spaces-plus"` and on the space object), mirrored to/from `shared("spaces.pinned")` alongside `shared("spaces.pinned_locations")`. `spaces-plus` polls each active machine every 2 s via `exec` + `hc connect` (and pushes local changes immediately with CAS). When the `"spaces-plus"` field has never existed on a space (e.g., desktop without Whistl), `spaces-plus` falls back to `shared("spaces.pinned")`; explicit `false` is respected so remote unpins stick. When Whistl runs against a desktop without `spaces-plus`, `herdr-app` preserves the unknown field and Whistl pinning keeps working (degraded: desktop sidebar does not show the pin).
+
+When pinning, the mod freezes the space's location at that moment and creates a `New tab` tab using the `space-pin` mod; it is what remains when all terminals/agents close. Terminals running `cd` inside a pinned space do not alter its location or git branch/status; only unpinned spaces follow terminal `cd`. When unpinning, the placeholder tab is closed and the space resumes following terminal `cd`. The menu's **Close** item still closes the space explicitly.
 
 > If you want the placeholder tab to be hidden automatically while other tabs exist in the space, install the `herdr-tab-actions` (`tabs-ref`) package.
 
