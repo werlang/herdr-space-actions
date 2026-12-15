@@ -10,6 +10,7 @@ import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { spaces, machines, panes, run, openOverlay, closeOverlay, props, exec, hc, theme, shared, setShared, watchFolder, window, layout, nextCommand, appHome, readTextFile } from "herdr";
 import { matchingSpaces } from "./search.js";
 import { createActivityTracker } from "./activity.js";
+import { readDocPins, reconcilePins, writeDocPinsCas, toDocId, toSharedId } from "./pin-sync.js";
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -64,6 +65,11 @@ function place(s, ps) {
 function hasPinTab(s, ps = panes()) {
   const tabs = new Set((s.tabs ?? []).map((c) => c.id));
   return ps.some((p) => p.mod === "space-pin" && tabs.has(p.tab));
+}
+// Remote space ids are qualified with `machine/`; local ids are bare.
+function machineOwnsId(id, machine) {
+  if (typeof id !== "string") return false;
+  return machine ? id.startsWith(`${machine}/`) : !id.includes("/");
 }
 // A repo row carries a second, smaller line (branch and state); the rest stay
 // one line tall.
@@ -172,6 +178,8 @@ export default class Spaces extends View {
     this.handle = cx.focus_handle();
     this.machines = [];
     this.pendingPins = new Set();
+    this.pinState = new Map(); // machine -> { busy, rerun, lastSynced: Set<string> }
+    this.pinSharedSeen = JSON.stringify(shared("spaces.pinned") ?? []);
     /** @type {Record<string, boolean>} which OPTIONAL_MODS are installed */
     this.mods = {};
     this.probeMods(cx);
@@ -187,6 +195,8 @@ export default class Spaces extends View {
     // only when its answer could have changed (see `due`).
     cx.timer.every(250, (cx) => this.checkNew(cx));
     cx.timer.after(100, () => this.ensurePinTabs());
+    cx.timer.after(200, (cx) => this.syncPins(cx));
+    cx.timer.every(2000, (cx) => this.syncPins(cx));
     // A mod command instead of Herdr's built-in tab.new, so a pinned space
     // starts its terminals where it is pinned, not where the space was made.
     // Opening the New tab screen is `tabs-ref.newTab` in herdr-tab-actions;
@@ -213,6 +223,12 @@ export default class Spaces extends View {
 
   checkNew(cx) {
     const now = Date.now();
+    const pinSnapshot = JSON.stringify(shared("spaces.pinned") ?? []);
+    if (pinSnapshot !== this.pinSharedSeen) {
+      this.pinSharedSeen = pinSnapshot;
+      cx.notify();
+      this.syncPins(cx);
+    }
     const sp = spaces();
     const ps = panes();
     this.ensurePinTabs(sp, ps);
@@ -264,6 +280,187 @@ export default class Spaces extends View {
       run("tab.new", { space: p.id, mod: "space-pin", name: "New tab", props: { space: p.id, folder: loc } });
       if (activeSpace) run("space.select", { id: activeSpace });
       if (activeTab) run("tab.select", { id: activeTab });
+    }
+  }
+
+  /**
+   * Run one JSON-RPC request through `hc connect` on a machine's core.
+   * `on` omitted/null is this computer; a machine name routes the exec there.
+   * @param {object} req JSON-RPC request
+   * @param {string | null | undefined} on machine name, or null/undefined for local
+   * @returns {Promise<any>} parsed JSON-RPC response (or an `{ error }` object)
+   */
+  async hcRpc(req, on) {
+    const command = 'HC="${HOME}/.local/bin/hc"; [ -x "$HC" ] || HC="$(command -v hc)"; printf "%s\\n" "$1" | "$HC" connect';
+    const r = await exec("sh", ["-c", command, "sh", JSON.stringify(req)], on ? { on } : {});
+    if (!r) return { error: { kind: "exec", message: "no result" } };
+    const raw = (r.stdout || "").trim();
+    let parsed = null;
+    try { parsed = JSON.parse(raw); } catch {}
+    if (!parsed) {
+      const line = raw.split("\n").find((candidate) => candidate.trim().startsWith("{")) ?? "";
+      try { parsed = JSON.parse(line); } catch {}
+    }
+    if (r.code !== 0) {
+      if (parsed?.error) return parsed;
+      return { error: { kind: "exec", message: (r.stderr || raw || `exit ${r.code}`).trim() } };
+    }
+    if (!parsed) return { error: { kind: "parse", message: "malformed hc response" } };
+    return parsed;
+  }
+
+  /**
+   * Poll the `herdr-app` document of every machine with open spaces, pushing
+   * local pin changes and mirroring document changes into `spaces.pinned`.
+   * @param {object} cx
+   */
+  syncPins(cx) {
+    const machines = new Set([null]);
+    for (const space of spaces()) machines.add(space.machine ?? null);
+    for (const machine of machines) this.syncPinsOn(machine, cx);
+  }
+
+  /**
+   * Start one serialized sync for a machine; overlaps set a rerun flag.
+   * @param {string | null} machine
+   * @param {object} cx
+   */
+  syncPinsOn(machine, cx) {
+    const key = machine ?? "";
+    let state = this.pinState.get(key);
+    if (!state) {
+      const machineSpaceIds = new Set(
+        spaces().filter((space) => (space.machine ?? null) === machine).map((space) => space.id),
+      );
+      const owned = (shared("spaces.pinned") ?? []).filter(
+        (id) => machineSpaceIds.has(id) || machineOwnsId(id, machine),
+      );
+      state = { busy: false, rerun: false, lastSynced: new Set(owned) };
+      this.pinState.set(key, state);
+    }
+    if (state.busy) {
+      state.rerun = true;
+      return;
+    }
+    state.busy = true;
+    cx.spawn(async (cx) => {
+      try {
+        await this.runPinSync(machine, state, cx);
+      } catch {
+        // Offline, missing hc or malformed output: stay silent and retry next poll.
+      } finally {
+        state.busy = false;
+        if (state.rerun) {
+          state.rerun = false;
+          this.syncPinsOn(machine, cx);
+        }
+      }
+    });
+  }
+
+  /**
+   * One synchronization round for a machine: read the doc, reconcile against
+   * shared pins, write shared/location/placeholder updates, then CAS any doc
+   * pin changes.
+   * @param {string | null} machine
+   * @param {{ lastSynced: Set<string> }} state
+   * @param {object} cx
+   */
+  async runPinSync(machine, state, cx) {
+    const response = await this.hcRpc(
+      { jsonrpc: "2.0", id: 1, method: "doc.get", params: { name: "herdr-app" } },
+      machine,
+    );
+    if (!response || response.error || !response.result) return;
+    const doc = response.result.value ?? null;
+    const { pinned: rawPinned, explicit: rawExplicit } = readDocPins(doc);
+    const machineSpaces = spaces().filter((space) => (space.machine ?? null) === machine);
+    const spaceIds = new Set(machineSpaces.map((space) => space.id));
+    // Remote space ids are normally machine-qualified; tolerate older/raw ids too.
+    const sharedIdOf = (rawId) => {
+      const prefixed = toSharedId(rawId, machine);
+      return machine && !spaceIds.has(prefixed) && spaceIds.has(rawId) ? rawId : prefixed;
+    };
+    const docIdOf = (sharedId) => {
+      if (machine && !sharedId.startsWith(`${machine}/`)) return sharedId;
+      return toDocId(sharedId, machine);
+    };
+    const docPinned = new Set([...rawPinned].map(sharedIdOf));
+    const docExplicit = new Set([...rawExplicit].map(sharedIdOf));
+    const allShared = new Set(shared("spaces.pinned") ?? []);
+    const sharedPinned = new Set(
+      [...allShared].filter((id) => spaceIds.has(id) || machineOwnsId(id, machine)),
+    );
+    const result = reconcilePins({
+      docPinned,
+      docExplicit,
+      sharedPinned,
+      lastSyncedPinned: state.lastSynced,
+      spaceIds,
+    });
+    state.lastSynced = new Set(result.nextLastSyncedPinned);
+    if (result.sharedChanged) {
+      const nextAll = new Set(shared("spaces.pinned") ?? []);
+      for (const id of [...nextAll]) {
+        if ((spaceIds.has(id) || machineOwnsId(id, machine)) && !result.sharedPinned.has(id)) nextAll.delete(id);
+      }
+      for (const id of result.sharedPinned) nextAll.add(id);
+      const nextList = [...nextAll];
+      setShared("spaces.pinned", nextList);
+      this.pinSharedSeen = JSON.stringify(nextList);
+      const locs = { ...(shared("spaces.pinned_locations") ?? {}) };
+      let locsChanged = false;
+      const added = [...result.sharedPinned].filter((id) => !sharedPinned.has(id));
+      const removed = [...sharedPinned].filter((id) => !result.sharedPinned.has(id));
+      for (const id of removed) {
+        if (id in locs) {
+          delete locs[id];
+          locsChanged = true;
+        }
+      }
+      const ps = panes();
+      for (const id of added) {
+        if (locs[id]) continue;
+        const space = machineSpaces.find((candidate) => candidate.id === id);
+        const loc = space ? place(space, ps) : undefined;
+        if (loc) {
+          locs[id] = loc;
+          locsChanged = true;
+        }
+      }
+      if (locsChanged) setShared("spaces.pinned_locations", locs);
+      if (removed.length) this.closeUnpinnedPinTabs(removed, ps);
+      if (added.length) this.ensurePinTabs();
+      cx.notify();
+    }
+    if (result.docChanges.length) {
+      const rawChanges = result.docChanges.map((change) => ({
+        id: docIdOf(change.id),
+        pinned: change.pinned,
+      }));
+      await writeDocPinsCas((req) => this.hcRpc(req, machine), rawChanges);
+    }
+  }
+
+  /**
+   * Close space-pin placeholder tabs for spaces unpinned in the document,
+   * leaving a placeholder alone if it is the space's only tab so the desktop
+   * does not close the space itself.
+   * @param {Iterable<string>} ids newly unpinned space ids
+   * @param {Array<any>} ps panes snapshot
+   */
+  closeUnpinnedPinTabs(ids, ps = panes()) {
+    const unpinned = new Set(ids);
+    for (const space of spaces()) {
+      if (!unpinned.has(space.id)) continue;
+      const tabs = space.tabs ?? [];
+      const pinTabIds = new Set(
+        tabs.filter((tab) => ps.some((pane) => pane.tab === tab.id && pane.mod === "space-pin")).map((tab) => tab.id),
+      );
+      if (!pinTabIds.size) continue;
+      const hasRegular = tabs.some((tab) => !pinTabIds.has(tab.id));
+      if (!hasRegular) continue;
+      for (const id of pinTabIds) run("tab.close", { id });
     }
   }
 
