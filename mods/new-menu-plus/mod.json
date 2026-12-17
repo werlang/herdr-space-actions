@@ -7,7 +7,7 @@
   "overlay": {
     "kind": "popup",
     "width": 250,
-    "height": 512
+    "height": 543
   },
   "terminalGroups": true
 }

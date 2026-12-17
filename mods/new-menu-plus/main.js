@@ -14,6 +14,24 @@ const worktreeMod = () => readTextFile(`${appHome()}/mods/worktree-plus/mod.json
   .then((text) => (typeof text === "string" ? "worktree-plus" : "worktree"))
   .catch(() => "worktree");
 
+/**
+ * Whether the optional `agent-chat` mod is installed. Its tab opens a fresh
+ * harness-agnostic conversation (`props.agnostic`) with no terminal attached.
+ * @returns {Promise<boolean>}
+ */
+const chatMod = () => readTextFile(`${appHome()}/mods/agent-chat/mod.json`)
+  .then((text) => typeof text === "string")
+  .catch(() => false);
+
+/**
+ * Whether `file-editor`'s right group can host standalone mod tabs such as
+ * Agent Chat. Older builds only consume terminal requests from the queue.
+ * @returns {Promise<boolean>}
+ */
+const groupChats = () => readTextFile(`${appHome()}/mods/file-editor/mod.json`)
+  .then((text) => JSON.parse(text)?.rightGroupChats === true)
+  .catch(() => false);
+
 // The last agents each machine reported, shown at once while knownAgents() checks again.
 const KNOWN = "new-menu.agents";
 
@@ -51,6 +69,12 @@ export default class NewMenuPlus extends View {
     this.agents = shared(KNOWN)?.[where] ?? [];
     this.worktree = "worktree";
     cx.spawn(async () => { this.worktree = await worktreeMod(); });
+    this.chat = false;
+    this.groupChat = false;
+    cx.spawn(async cx => {
+      [this.chat, this.groupChat] = await Promise.all([chatMod(), groupChats()]);
+      cx.notify();
+    });
     this.handle = cx.focus_handle();
     this.handle.focus();
     if (props()?.overlay) setShared("new-menu.open", props().overlay);
@@ -77,6 +101,34 @@ export default class NewMenuPlus extends View {
     setShared("tabs.rightGroupRequests", [...requests, { ...request, name: agent?.name ?? "Terminal" }]);
   }
 
+  /**
+   * Opens a fresh Agent Chat in the active space. `agnostic: true` starts an
+   * unattached conversation that spawns its harness only on the first prompt.
+   * In the split group the request goes through the right-group queue instead.
+   * @param {any} space active space
+   * @param {boolean} [rightGroup=false] open as a tab in the split group
+   */
+  startChat(space, rightGroup = false) {
+    const tabProps = { agnostic: true };
+    if (!rightGroup) {
+      run("tab.new", {
+        space: space?.id,
+        name: "Agent Chat",
+        mod: "agent-chat",
+        props: tabProps,
+      });
+      return;
+    }
+    if (!space) return;
+    const requests = shared("tabs.rightGroupRequests") ?? [];
+    setShared("tabs.rightGroupRequests", [...requests, {
+      space: space.id,
+      name: "Agent Chat",
+      mod: "agent-chat",
+      props: tabProps,
+    }]);
+  }
+
   row(id, icon, name, action, hint = "", enabled = true) {
     const t = theme();
     return h_flex().id(id).h(31).px(9).gap(10).rounded(7).items_center().flex_none()
@@ -90,7 +142,8 @@ export default class NewMenuPlus extends View {
     const folder = spaceFolder(space);
     const splitGroup = props()?.splitGroup === true;
     const rightGroup = props()?.rightGroup === true;
-    const extraRow = Number(splitGroup || rightGroup);
+    const showChat = this.chat && (!rightGroup || this.groupChat);
+    const extraRow = Number(splitGroup || rightGroup) + Number(showChat);
     const byName = (a, b) => (a.name ?? "").localeCompare(b.name ?? "");
     const installed = this.agents.filter(a => a.installed).sort(byName);
     const choices = [...installed, ...this.agents.filter(a => !a.installed).sort(byName).slice(0, 2)];
@@ -104,6 +157,12 @@ export default class NewMenuPlus extends View {
           this.startTab(space, folder, null, rightGroup);
           return;
         }
+        if (showChat && (e.key === "c" || e.key === "C")) {
+          setShared("new-menu.open", null);
+          closeOverlay(props().overlay);
+          this.startChat(space, rightGroup);
+          return;
+        }
         const agent = /^[1-9]$/.test(e.key) ? installed[Number(e.key) - 1] : null;
         if (!agent) return;
         setShared("new-menu.open", null);
@@ -111,6 +170,13 @@ export default class NewMenuPlus extends View {
         this.startTab(space, folder, agent, rightGroup);
       })
       .child(this.row("terminal", svg("icons/shell.svg").size(14), "Terminal", () => this.startTab(space, folder, null, rightGroup), "T"))
+      .when(showChat, (element) => element.child(this.row(
+        "chat",
+        svg("mods/new-menu-plus/chat.svg").size(14),
+        "Agent Chat",
+        () => this.startChat(space, rightGroup),
+        "C",
+      )))
       .child(div().px(9).pt(8).pb(4).text_size(11).text_color(t.dim).child("Start an agent"))
       .child(v_flex().flex_1().min_h(0).overflow_y_scrollbar()
         .children(choices.map((a, i) => this.row(a.key, a.tint ? svg(a.icon).size(14).text_color(t.foreground) : image(a.icon).size(14), a.name,

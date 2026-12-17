@@ -5,7 +5,16 @@
 
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { props, spaces, panes, run, theme, shared, setShared, knownAgents, window, keys, nextCommand } from "herdr";
+import { props, spaces, panes, run, theme, shared, setShared, knownAgents, window, keys, nextCommand, appHome, readTextFile } from "herdr";
+
+/**
+ * Whether the optional `agent-chat` mod is installed. Its tab opens a fresh
+ * harness-agnostic conversation (`props.agnostic`) with no terminal attached.
+ * @returns {Promise<boolean>}
+ */
+const chatInstalled = () => readTextFile(`${appHome()}/mods/agent-chat/mod.json`)
+  .then((text) => typeof text === "string")
+  .catch(() => false);
 
 // The last agents each machine reported, shared with new-menu / new-menu-plus.
 const KNOWN = "new-menu.agents";
@@ -143,6 +152,7 @@ export default class SpacePin extends View {
     const space = spaces().find((s) => s.id === props()?.space) ?? spaces().find((s) => s.active);
     const where = space?.machine ?? "";
     this.agents = shared(KNOWN)?.[where] ?? [];
+    this.chat = false;
     cx.spawn(async (cx) => {
       try {
         this.agents = await knownAgents({ on: space?.machine });
@@ -152,9 +162,14 @@ export default class SpacePin extends View {
       }
       cx.notify();
     });
+    cx.spawn(async (cx) => {
+      this.chat = await chatInstalled();
+      cx.notify();
+    });
   }
 
-  launch(argv, name) {
+  /** The space, folder, and visible placeholder tab this copy belongs to. */
+  context() {
     const value = props() ?? {};
     const space = spaces().find((candidate) => candidate.id === value.space)
       ?? spaces().find((candidate) => candidate.active)
@@ -162,6 +177,25 @@ export default class SpacePin extends View {
     const folder = (space && place(space)) || value.folder;
     const allPanes = panes();
     const myTab = (space?.tabs ?? []).find((t) => t.active && allPanes.some((p) => p.tab === t.id && p.mod === "space-pin"));
+    return { space, folder, myTab };
+  }
+
+  /** Replaces this placeholder tab with a fresh unattached Agent Chat tab. */
+  openChat() {
+    const { space, myTab } = this.context();
+    run("tab.new", {
+      space: space?.id,
+      name: "Agent Chat",
+      mod: "agent-chat",
+      props: { agnostic: true },
+    });
+    if (myTab?.id) {
+      run("tab.close", { id: myTab.id });
+    }
+  }
+
+  launch(argv, name) {
+    const { space, folder, myTab } = this.context();
 
     if (name && argv) {
       run("tab.new", { name, space: space?.id, ...(folder ? { folder } : {}), argv });
@@ -193,7 +227,8 @@ export default class SpacePin extends View {
     const where = space?.machine ?? "";
     const agents = (this.agents && this.agents.length) ? this.agents : (shared(KNOWN)?.[where] ?? []);
     const installed = agents.filter((a) => a.installed).sort((a, b) => (a.name ?? "").localeCompare(b.name ?? ""));
-    const count = 1 + installed.length;
+    const chat = Boolean(this.chat);
+    const count = 1 + installed.length + Number(chat);
     const menuHeight = Math.min(280, 10 + count * 31);
 
     return v_flex().size_full().bg(t.surface).items_center().justify_center().p(24)
@@ -204,6 +239,10 @@ export default class SpacePin extends View {
         // GPUI reports named keys in lowercase ("enter"); keep "Enter" for other builds.
         if (e.key === "enter" || e.key === "Enter" || e.key === "t" || e.key === "T") {
           this.launch();
+          return;
+        }
+        if (chat && (e.key === "c" || e.key === "C")) {
+          this.openChat();
           return;
         }
         const agent = /^[1-9]$/.test(e.key) ? installed[Number(e.key) - 1] : null;
@@ -219,6 +258,7 @@ export default class SpacePin extends View {
         .rounded(8).bg(t.popover).border_1().border_color(t.border).p(5).text_size(12.8)
         .when(count * 31 > 270, (el) => el.overflow_y_scrollbar())
         .child(this.row("terminal", svg("icons/shell.svg").size(14), "Terminal", () => this.launch(), "T"))
+        .when(chat, (el) => el.child(this.row("chat", svg("mods/space-pin/chat.svg").size(14), "Agent Chat", () => this.openChat(), "C")))
         .children(installed.map((a, i) => this.row(a.key, a.tint ? svg(a.icon).size(14).text_color(t.foreground) : image(a.icon).size(14), a.name,
           () => this.launch(a.run, a.name), i < 9 ? String(i + 1) : ""))));
   }

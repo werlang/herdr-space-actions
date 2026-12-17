@@ -48,14 +48,14 @@ Close the field with the **×** button or `Escape`; both clear the query and res
 
 ## Pin behavior
 
-Pinning stores the authoritative state in the core `herdr-app` document under each space object as `"spaces-plus": { "pinned": true | false }` and mirrors it with `shared("spaces.pinned")`. `spaces-plus` polls each active machine every 2 s via `exec` + `hc connect` (and writes immediately on local pin toggles with CAS), locks the space's location into `shared("spaces.pinned_locations")`, and adds a **New tab** placeholder backed by `space-pin`. It is not a terminal: it is a small New tab screen with Terminal and installed-agent shortcuts (`T`/Enter, `1`–`9`). If every terminal and agent in the space closes, the placeholder tab is still there, so the space remains. The sidebar row shows a pin icon while it is pinned.
+Pinning stores the authoritative state in the core `herdr-app` document under each space object as `"spaces-plus": { "pinned": true | false }` and mirrors it with `shared("spaces.pinned")`. `spaces-plus` polls each active machine every 2 s via `exec` + `hc connect` (and writes immediately on local pin toggles with CAS), locks the space's location into `shared("spaces.pinned_locations")`, and adds a **New tab** placeholder backed by `space-pin`. It is not a terminal: it is a small New tab screen with Terminal, installed-agent, and (when `agent-chat` is installed) **Agent Chat** shortcuts (`T`/Enter, `1`–`9`, `C`). If every terminal and agent in the space closes, the placeholder tab is still there, so the space remains. The sidebar row shows a pin icon while it is pinned.
 
 - **Desktop without Whistl:** when the `"spaces-plus"` field has never existed on a space, `spaces-plus` falls back to `shared("spaces.pinned")` so local pinning behaves identically.
 - **Whistl without `spaces-plus`:** `herdr-app` preserves unknown per-space fields across writes and restarts, so Whistl's space pins keep syncing through the `herdr-app` document; the desktop simply does not render the pin icon or placeholder tab (degraded, no data loss).
 
 After pinning, the space's location is fixed: running `cd` in terminals inside the space does not change its tracked location, git repo, branch status, or VS Code target folder. Only unpinned spaces follow terminal `cd`.
 
-Opening a new terminal or agent via the UI `+` button (`new-menu-plus`) opens directly in the space's folder (or fixed pinned location), rather than the current directory of the focused terminal.
+Opening a new terminal or agent via the UI `+` button (`new-menu-plus`) opens directly in the space's folder (or fixed pinned location), rather than the current directory of the focused terminal. The same menu has an **Agent Chat** row (`C`) that opens a fresh standalone `agent-chat` tab (`props: { agnostic: true }`), starting an unattached conversation that spawns its harness only on the first prompt; in the split group (`file-editor`'s right-hand group) it opens an Agent Chat tab inside that group instead, when `file-editor` advertises `rightGroupChats`. The row is hidden when `agent-chat` is not installed, and in right-group mode when the installed `file-editor` cannot host it.
 
 > **Tip:** If you also want this placeholder tab hidden automatically while other tabs exist in the space, install [`herdr-tab-actions`](https://github.com/werlang/herdr-tab-actions) (`tabs-ref`).
 
@@ -102,9 +102,10 @@ Install all seven for the full feature, or only the ones you want: no mod here n
 |---|---|
 | `spaces-plus` | no `space-menu`: right-click opens Herdr's own menu · no `space-pin`: pinned spaces keep their folder and order, but no placeholder tab · without `spaces-plus` installed, `herdr-app` preserves `"spaces-plus"` fields so Whistl pins still work (desktop sidebar just omits pins) |
 | `space-menu` | no `space-pin`: **Pin space** is hidden (Unpin still shows for spaces pinned earlier) · no `worktree-plus`: Herdr's own worktree dialog |
-| `new-menu-plus` | no `worktree-plus`: Herdr's own worktree dialog |
+| `new-menu-plus` | no `worktree-plus`: Herdr's own worktree dialog · no `agent-chat`: the **Agent Chat** row is hidden · in the right group, no `file-editor` `rightGroupChats`: the row is hidden |
 | `changes-plus` | no [`git-graph`](https://github.com/werlang/herdr-git-graph): the Git Graph button is hidden |
-| `agents-plus`, `space-pin`, `worktree-plus` | standalone |
+| `space-pin` | no `agent-chat`: the **Agent Chat** shortcut is hidden |
+| `agents-plus`, `worktree-plus` | standalone |
 
 Optional mods are detected from `~/.config/herdr-app/mods/`, so installing or turning one off applies live.
 
