@@ -492,13 +492,41 @@ export default class Agents extends View {
     const collapsed = narrow();
     const sort = sortOf();
     const pendingClose = new Set(shared("tabs.pending_close") ?? []);
-    const visible = pendingClose.size ? agents().filter((a) => !pendingClose.has(a.tab)) : agents();
+    const all = terminals();
+    const nativeAgents = pendingClose.size ? agents().filter((a) => !pendingClose.has(a.tab)) : agents();
+    const coveredTabs = new Set(nativeAgents.map((a) => a.tab));
+    const coveredAddresses = new Set(nativeAgents.map((a) => a.address));
+    const activeChats = shared("agent-chat.activeTerminals") ?? {};
+    const spots = new Map(spaces().flatMap((s) => s.tabs.map((tab) => [tab.id, { space: s, tab }])));
+    const chatAgents = panes()
+      .filter((p) => p.mod === "agent-chat" && !pendingClose.has(p.tab) && !coveredTabs.has(p.tab))
+      .map((p) => {
+        const spot = spots.get(p.tab);
+        const info = activeChats[p.pane] ?? null;
+        const term = info?.terminal ? all.find((x) => x.address === info.terminal) ?? null : null;
+        const address = term?.address || info?.terminal || p.pane;
+        if (coveredAddresses.has(address)) return null;
+        coveredAddresses.add(address);
+        return {
+          address,
+          pane: p.pane,
+          tab: p.tab,
+          space: spot?.space.id || "",
+          space_name: spot?.space.name || "",
+          status: term?.status || "idle",
+          program: term?.program || { name: info?.label || "Agent Chat", key: info?.harness || "agent-chat", agent: true },
+          title: term?.title || (spot?.tab.named ? spot.tab.name : "") || info?.label || "Agent Chat",
+          pinned: false,
+          chatOnly: true,
+        };
+      })
+      .filter(Boolean);
+    const visible = [...nativeAgents, ...chatAgents];
     const show = showOf();
     const showAgents = show.id !== "terminals";
     const showTerms = show.id !== "agents";
     const listed = showAgents ? visible : [];
     this.listed = new Map(listed.map((a) => [a.address, a.status]));
-    const all = terminals();
     this.migratePins(all);
     // The chat view (a mod pane) keeps its tab's agent selected (see selection.js).
     const shown = selectedAgent({ focused: focused(), panes: panes(), agents: listed });

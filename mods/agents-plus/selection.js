@@ -24,9 +24,12 @@ export function selectedAgent({ focused, panes = [], agents = [] } = {}) {
     // A real pane: the terminal shown in it, or its own terminal.
     const term = focused?.shown || pane.terminal;
     if (term) return isAgent(term) ? term : null;
-    // A mod pane (the chat view): the tab's one agent terminal is the agent on screen.
+    // A mod pane (the chat view): the tab's one agent terminal is the agent on screen,
+    // or a standalone chat pane whose agent entry is keyed by its own pane id.
     const terms = panes.filter((p) => p.tab === pane.tab && isAgent(p.terminal));
-    return terms.length === 1 ? terms[0].terminal : null;
+    if (terms.length === 1) return terms[0].terminal;
+    const byPane = agents.find((a) => a.pane === pane.pane);
+    return byPane ? byPane.address : null;
   }
 
   // No model pane: a layout block. A terminal block names its terminal; an
