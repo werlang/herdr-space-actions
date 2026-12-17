@@ -498,7 +498,9 @@ export default class Agents extends View {
     const coveredAddresses = new Set(nativeAgents.map((a) => a.address));
     const activeChats = shared("agent-chat.activeTerminals") ?? {};
     const spots = new Map(spaces().flatMap((s) => s.tabs.map((tab) => [tab.id, { space: s, tab }])));
-    const chatAgents = panes()
+    const paneList = panes();
+    const windowActive = Boolean(window()?.active);
+    const chatAgents = paneList
       .filter((p) => p.mod === "agent-chat" && !pendingClose.has(p.tab) && !coveredTabs.has(p.tab))
       .map((p) => {
         const spot = spots.get(p.tab);
@@ -509,7 +511,16 @@ export default class Agents extends View {
         coveredAddresses.add(address);
         // A visible chat publishes its own resolved status; hidden chats and
         // older agent-chat builds fall back to the backing terminal's status.
-        const chatStatus = typeof info?.status === "string" ? info.status : "";
+        // A hidden copy may not have republished its null fallback (or was
+        // reloaded without a pane id), so never trust its snapshot unless its
+        // tab is the active one on screen and no zoomed sibling covers it.
+        const zoomed = paneList.find((q) => q.tab === p.tab && q.zoomed);
+        const chatShown =
+          windowActive &&
+          Boolean(spot?.space.active) &&
+          Boolean(spot?.tab.active) &&
+          (!zoomed || zoomed.pane === p.pane);
+        const chatStatus = chatShown && typeof info?.status === "string" ? info.status : "";
         const termStatus =
           typeof term?.status === "string" ? term.status : term?.status?.state || term?.status?.word || "";
         const rawStatus = chatStatus || termStatus || "idle";
