@@ -415,6 +415,18 @@ export default class Agents extends View {
     run("space.select", { id: agent.space });
     const all = panes();
     const agentPane = all.find((p) => p.pane === agent.pane);
+    if (agent.status === "done" && agentPane?.mod === "agent-chat") {
+      try {
+        const activeChats = shared("agent-chat.activeTerminals") ?? {};
+        const info = activeChats[agentPane.pane];
+        if (info && !info.doneRead) {
+          setShared("agent-chat.activeTerminals", {
+            ...activeChats,
+            [agentPane.pane]: { ...info, status: info.status === "done" ? "idle" : info.status, doneRead: true },
+          });
+        }
+      } catch (_e) {}
+    }
     const zoomedChat = agentPane
       ? all.find((p) => p.tab === agentPane.tab && p.mod === "agent-chat" && p.zoomed)
       : null;
@@ -523,7 +535,10 @@ export default class Agents extends View {
         const chatStatus = chatShown && typeof info?.status === "string" ? info.status : "";
         const termStatus =
           typeof term?.status === "string" ? term.status : term?.status?.state || term?.status?.word || "";
-        const rawStatus = chatStatus || termStatus || "idle";
+        // Preserve a read acknowledgement for background terminals whose
+        // backing Herdr status stays `done` after the chat tab is hidden.
+        const effectiveTermStatus = termStatus === "done" && info?.doneRead ? "idle" : termStatus;
+        const rawStatus = chatStatus || effectiveTermStatus || "idle";
         return {
           address,
           pane: p.pane,
