@@ -507,13 +507,19 @@ export default class Agents extends View {
         const address = term?.address || info?.terminal || p.pane;
         if (coveredAddresses.has(address)) return null;
         coveredAddresses.add(address);
+        // A visible chat publishes its own resolved status; hidden chats and
+        // older agent-chat builds fall back to the backing terminal's status.
+        const chatStatus = typeof info?.status === "string" ? info.status : "";
+        const termStatus =
+          typeof term?.status === "string" ? term.status : term?.status?.state || term?.status?.word || "";
+        const rawStatus = chatStatus || termStatus || "idle";
         return {
           address,
           pane: p.pane,
           tab: p.tab,
           space: spot?.space.id || "",
           space_name: spot?.space.name || "",
-          status: term?.status || "idle",
+          status: rawStatus === "error" ? "blocked" : rawStatus,
           program: term?.program || { name: info?.label || "Agent Chat", key: info?.harness || "agent-chat", agent: true },
           title: term?.title || (spot?.tab.named ? spot.tab.name : "") || info?.label || "Agent Chat",
           pinned: false,
