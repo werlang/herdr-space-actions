@@ -5,7 +5,7 @@
 
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { props, spaces, panes, run, theme, shared, setShared, knownAgents, window, keys, nextCommand, appHome, readTextFile } from "herdr";
+import { props, spaces, panes, focused, run, theme, shared, setShared, knownAgents, window, keys, nextCommand, appHome, readTextFile } from "herdr";
 
 /**
  * Whether the optional `agent-chat` mod is installed. Its tab opens a fresh
@@ -60,9 +60,13 @@ export default class SpacePin extends View {
    * the visible one, so the visible placeholder never kept it.
    */
   isViewVisible() {
+    const mine = props()?.space;
+    // The 50ms timer asks this in every hidden copy too. focused() is small,
+    // while spaces() and panes() copy Herdr's whole state: rule those out first.
+    const shownSpace = focused()?.space;
+    if (mine && shownSpace && shownSpace !== mine) return false;
     const space = spaces().find((s) => s.active);
     if (!space) return false;
-    const mine = props()?.space;
     if (mine && mine !== space.id) return false;
     const activeTab = (space.tabs ?? []).find((t) => t.active);
     if (!activeTab) return false;
