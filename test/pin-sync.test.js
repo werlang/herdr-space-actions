@@ -2,8 +2,11 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
   applyCommittedDocChanges,
+  applyCommittedFolderChanges,
   applyPinsToDoc,
+  mergeDocChanges,
   readDocPins,
+  reconcileLockedFolders,
   reconcilePins,
   toDocId,
   toSharedId,
@@ -617,6 +620,502 @@ describe("reconcilePins", () => {
   });
 });
 
+describe("readDocPins locked folders", () => {
+  it("returns non-blank locked_folder values and flags leftovers on unpinned spaces", () => {
+    const result = readDocPins({
+      spaces: [
+        { id: "sp1", "spaces-plus": { pinned: true, locked_folder: "/a" } },
+        { id: "sp2", "spaces-plus": { pinned: false, locked_folder: "/b" } },
+        { id: "sp3", "spaces-plus": { pinned: true, locked_folder: "   " } },
+        { id: "sp4", "spaces-plus": { pinned: true, locked_folder: 42 } },
+        { id: "sp5", "spaces-plus": { locked_folder: "/c" } },
+      ],
+    });
+    assert.deepEqual([...result.lockedFolders], [["sp1", "/a"], ["sp2", "/b"], ["sp5", "/c"]]);
+    assert.deepEqual([...result.leftoverLockedFolders], ["sp2", "sp5"]);
+  });
+
+  it("returns empty folder collections on malformed documents without throwing", () => {
+    for (const doc of [null, undefined, "", 42, {}, { spaces: null }, { spaces: "nope" }, { spaces: [null, 1, { id: "sp1", "spaces-plus": null }] }]) {
+      const result = readDocPins(doc);
+      assert.equal(result.lockedFolders.size, 0);
+      assert.equal(result.leftoverLockedFolders.size, 0);
+    }
+  });
+});
+
+describe("applyPinsToDoc locked folders", () => {
+  const makeDoc = () => ({
+    spaces: [
+      {
+        id: "sp1",
+        name: "alpha",
+        folder: "/tmp/alpha",
+        custom: { nested: [1, 2, 3] },
+        tabs: [{ id: "t1", root: { id: "r1", type: "row", children: [] } }],
+        "spaces-plus": { pinned: true, color: "red", extra: { keep: true } },
+      },
+      {
+        id: "sp2",
+        name: "beta",
+        folder: "/tmp/beta",
+        tabs: [],
+        "spaces-plus": { pinned: false, keep: 2 },
+      },
+    ],
+  });
+
+  it("sets, changes, and deletes locked_folder while preserving tabs, root, unknown keys and root shape", () => {
+    const original = makeDoc();
+    const set = applyPinsToDoc(original, [{ id: "sp1", lockedFolder: "/a" }]);
+    assert.equal(set.changed, true);
+    assert.deepEqual(Object.keys(set.doc), ["spaces"]);
+    assert.deepEqual(set.doc.spaces[0]["spaces-plus"], {
+      pinned: true,
+      color: "red",
+      extra: { keep: true },
+      locked_folder: "/a",
+    });
+    assert.deepEqual(set.doc.spaces[0].tabs, original.spaces[0].tabs);
+    assert.equal(set.doc.spaces[0].folder, "/tmp/alpha");
+    assert.equal(set.doc.spaces[0].custom.nested[1], 2);
+    assert.equal("locked_folder" in original.spaces[0]["spaces-plus"], false);
+
+    const changed = applyPinsToDoc(set.doc, [{ id: "sp1", lockedFolder: "/b" }]);
+    assert.equal(changed.changed, true);
+    assert.equal(changed.doc.spaces[0]["spaces-plus"].locked_folder, "/b");
+    assert.equal(changed.doc.spaces[0]["spaces-plus"].color, "red");
+
+    const deleted = applyPinsToDoc(changed.doc, [{ id: "sp1", lockedFolder: null }]);
+    assert.equal(deleted.changed, true);
+    assert.equal("locked_folder" in deleted.doc.spaces[0]["spaces-plus"], false);
+    assert.equal(deleted.doc.spaces[0]["spaces-plus"].pinned, true);
+    assert.equal(deleted.doc.spaces[0]["spaces-plus"].extra.keep, true);
+  });
+
+  it("reports changed: false with the same doc when the folder already matches", () => {
+    const doc = makeDoc();
+    doc.spaces[0]["spaces-plus"].locked_folder = "/same";
+    const result = applyPinsToDoc(doc, [{ id: "sp1", lockedFolder: "/same" }]);
+    assert.equal(result.changed, false);
+    assert.equal(result.doc, doc);
+  });
+
+  it("unpinning deletes locked_folder in the same write and keeps other keys", () => {
+    const doc = makeDoc();
+    doc.spaces[0]["spaces-plus"].locked_folder = "/a";
+    const unpinned = applyPinsToDoc(doc, [{ id: "sp1", pinned: false }]);
+    assert.equal(unpinned.changed, true);
+    assert.deepEqual(unpinned.doc.spaces[0]["spaces-plus"], {
+      pinned: false,
+      color: "red",
+      extra: { keep: true },
+    });
+
+    const asked = applyPinsToDoc(doc, [{ id: "sp1", pinned: false, lockedFolder: "/ignored" }]);
+    assert.equal(asked.changed, true);
+    assert.equal("locked_folder" in asked.doc.spaces[0]["spaces-plus"], false);
+    assert.equal(asked.doc.spaces[0]["spaces-plus"].pinned, false);
+  });
+
+  it("folder-only changes on an unpinned space neither write a folder nor re-pin", () => {
+    const unpinned = makeDoc();
+    const result = applyPinsToDoc(unpinned, [{ id: "sp2", lockedFolder: "/x" }]);
+    assert.equal(result.changed, false);
+    assert.equal(result.doc, unpinned);
+    assert.equal(unpinned.spaces[1]["spaces-plus"].pinned, false);
+
+    const absent = { spaces: [{ id: "sp1", name: "alpha", folder: "/tmp", tabs: [] }] };
+    const absentResult = applyPinsToDoc(absent, [{ id: "sp1", lockedFolder: "/x" }]);
+    assert.equal(absentResult.changed, false);
+    assert.equal(absentResult.doc, absent);
+
+    const leftover = {
+      spaces: [{ id: "sp1", "spaces-plus": { pinned: false, locked_folder: "/old", keep: 1 } }],
+    };
+    const cleaned = applyPinsToDoc(leftover, [{ id: "sp1", lockedFolder: "/new" }]);
+    assert.equal(cleaned.changed, true);
+    assert.deepEqual(cleaned.doc.spaces[0]["spaces-plus"], { pinned: false, keep: 1 });
+  });
+});
+
+describe("reconcileLockedFolders", () => {
+  const spaceIds = new Set(["sp1"]);
+
+  it("deletes a leftover doc folder when unpinned and drops the baseline", () => {
+    const result = reconcileLockedFolders({
+      docLockedFolders: new Map([["sp1", "/leftover"]]),
+      sharedPinned: new Set(),
+      sharedLocations: {},
+      lastSyncedFolders: new Map([["sp1", "/leftover"]]),
+      spaceIds,
+    });
+    assert.deepEqual(result.docChanges, [{ id: "sp1", lockedFolder: null }]);
+    assert.equal(Object.prototype.hasOwnProperty.call(result.docChanges[0], "pinned"), false);
+    assert.equal(result.nextLastSyncedFolders.has("sp1"), false);
+    assert.equal(result.sharedChanged, false);
+    assert.deepEqual(result.sharedLocations, {});
+
+    const clean = reconcileLockedFolders({
+      docLockedFolders: new Map(),
+      sharedPinned: new Set(),
+      sharedLocations: {},
+      lastSyncedFolders: new Map(),
+      spaceIds,
+    });
+    assert.deepEqual(clean.docChanges, []);
+  });
+
+  it("adopts the doc folder into shared when pinned locally but missing", () => {
+    const result = reconcileLockedFolders({
+      docLockedFolders: new Map([["sp1", "/doc"]]),
+      sharedPinned: new Set(["sp1"]),
+      sharedLocations: { other: "/keep" },
+      lastSyncedFolders: new Map(),
+      spaceIds,
+    });
+    assert.equal(result.sharedChanged, true);
+    assert.deepEqual(result.sharedLocations, { other: "/keep", sp1: "/doc" });
+    assert.deepEqual(result.docChanges, []);
+    assert.equal(result.nextLastSyncedFolders.get("sp1"), "/doc");
+  });
+
+  it("pushes the local folder when pinned but the doc folder is absent (self-heal)", () => {
+    const result = reconcileLockedFolders({
+      docLockedFolders: new Map(),
+      sharedPinned: new Set(["sp1"]),
+      sharedLocations: { sp1: "/local" },
+      lastSyncedFolders: new Map([["sp1", "/local"]]),
+      spaceIds,
+    });
+    assert.deepEqual(result.docChanges, [{ id: "sp1", lockedFolder: "/local" }]);
+    assert.equal(Object.prototype.hasOwnProperty.call(result.docChanges[0], "pinned"), false);
+    assert.equal(result.nextLastSyncedFolders.get("sp1"), "/local");
+    assert.equal(result.sharedChanged, false);
+  });
+
+  it("does nothing when pinned values are equal", () => {
+    const result = reconcileLockedFolders({
+      docLockedFolders: new Map([["sp1", "/same"]]),
+      sharedPinned: new Set(["sp1"]),
+      sharedLocations: { sp1: "/same" },
+      lastSyncedFolders: new Map([["sp1", "/old-baseline"]]),
+      spaceIds,
+    });
+    assert.deepEqual(result.docChanges, []);
+    assert.equal(result.sharedChanged, false);
+    assert.equal(result.nextLastSyncedFolders.get("sp1"), "/same");
+  });
+
+  it("pushes local when local changed since the baseline, keeping the baseline pending", () => {
+    const result = reconcileLockedFolders({
+      docLockedFolders: new Map([["sp1", "/old"]]),
+      sharedPinned: new Set(["sp1"]),
+      sharedLocations: { sp1: "/new" },
+      lastSyncedFolders: new Map([["sp1", "/old"]]),
+      spaceIds,
+    });
+    assert.deepEqual(result.docChanges, [{ id: "sp1", lockedFolder: "/new" }]);
+    assert.equal(Object.prototype.hasOwnProperty.call(result.docChanges[0], "pinned"), false);
+    assert.equal(result.nextLastSyncedFolders.get("sp1"), "/old");
+    assert.equal(result.sharedChanged, false);
+  });
+
+  it("adopts the doc folder when it changed since the baseline", () => {
+    const result = reconcileLockedFolders({
+      docLockedFolders: new Map([["sp1", "/doc-new"]]),
+      sharedPinned: new Set(["sp1"]),
+      sharedLocations: { sp1: "/old" },
+      lastSyncedFolders: new Map([["sp1", "/old"]]),
+      spaceIds,
+    });
+    assert.deepEqual(result.docChanges, []);
+    assert.equal(result.sharedChanged, true);
+    assert.deepEqual(result.sharedLocations, { sp1: "/doc-new" });
+    assert.equal(result.nextLastSyncedFolders.get("sp1"), "/doc-new");
+  });
+
+  it("does nothing when pinned and both folders are missing, dropping stale baseline", () => {
+    const result = reconcileLockedFolders({
+      docLockedFolders: new Map(),
+      sharedPinned: new Set(["sp1"]),
+      sharedLocations: {},
+      lastSyncedFolders: new Map([["sp1", "/stale"]]),
+      spaceIds,
+    });
+    assert.deepEqual(result.docChanges, []);
+    assert.equal(result.sharedChanged, false);
+    assert.equal(result.nextLastSyncedFolders.has("sp1"), false);
+  });
+
+  it("keeps baselines and ignores writes for ids out of scope", () => {
+    const result = reconcileLockedFolders({
+      docLockedFolders: new Map([["sp2", "/leftover"]]),
+      sharedPinned: new Set(),
+      sharedLocations: { sp2: "/doc" },
+      lastSyncedFolders: new Map([["sp1", "/a"], ["sp2", "/b"]]),
+      spaceIds,
+    });
+    assert.deepEqual(result.docChanges, []);
+    assert.equal(result.sharedChanged, false);
+    assert.deepEqual([...result.nextLastSyncedFolders], [["sp2", "/b"]]);
+    assert.deepEqual(result.sharedLocations, { sp2: "/doc" });
+  });
+
+  it("self-heal happens once: feeding the written result back emits no further doc changes", async () => {
+    const server = createDocServer({
+      spaces: [{ id: "sp1", name: "alpha", folder: "/tmp", tabs: [], "spaces-plus": { pinned: true } }],
+    });
+    const sharedPinned = new Set(["sp1"]);
+    const sharedLocations = { sp1: "/local" };
+    let lastSyncedFolders = new Map([["sp1", "/local"]]);
+    let docChanges = null;
+    let nextLast = null;
+
+    const pins = readDocPins(server.doc);
+    const first = reconcileLockedFolders({
+      docLockedFolders: pins.lockedFolders,
+      sharedPinned,
+      sharedLocations,
+      lastSyncedFolders,
+      spaceIds,
+    });
+    assert.deepEqual(first.docChanges, [{ id: "sp1", lockedFolder: "/local" }]);
+    docChanges = first.docChanges;
+    nextLast = first.nextLastSyncedFolders;
+    const write = await writeDocPinsCas(server.rpc, docChanges);
+    assert.equal(write.ok, true);
+    assert.equal(write.changed, true);
+    assert.equal(server.calls.set, 1);
+    lastSyncedFolders = applyCommittedFolderChanges(nextLast, docChanges);
+
+    const pinsAfter = readDocPins(server.doc);
+    const second = reconcileLockedFolders({
+      docLockedFolders: pinsAfter.lockedFolders,
+      sharedPinned,
+      sharedLocations,
+      lastSyncedFolders,
+      spaceIds,
+    });
+    assert.deepEqual(second.docChanges, []);
+    const writeAgain = await writeDocPinsCas(server.rpc, second.docChanges);
+    assert.equal(writeAgain.ok, true);
+    assert.equal(writeAgain.changed, false);
+    assert.equal(server.calls.set, 1);
+  });
+
+  it("failed CAS keeps the previous baseline and retries the folder push", async () => {
+    const server = createDocServer(
+      { spaces: [{ id: "sp1", name: "alpha", folder: "/tmp", tabs: [], "spaces-plus": { pinned: true } }] },
+      { conflicts: 100 },
+    );
+    const sharedPinned = new Set(["sp1"]);
+    const sharedLocations = { sp1: "/local" };
+    let lastSyncedFolders = new Map([["sp1", "/prev"]]);
+    const pins = readDocPins(server.doc);
+    const result = reconcileLockedFolders({
+      docLockedFolders: pins.lockedFolders,
+      sharedPinned,
+      sharedLocations,
+      lastSyncedFolders,
+      spaceIds,
+    });
+    assert.deepEqual(result.docChanges, [{ id: "sp1", lockedFolder: "/local" }]);
+    lastSyncedFolders = result.nextLastSyncedFolders;
+    assert.equal(lastSyncedFolders.get("sp1"), "/prev");
+
+    const written = await writeDocPinsCas(server.rpc, result.docChanges);
+    assert.equal(written.ok, false);
+    if (written?.ok) lastSyncedFolders = applyCommittedFolderChanges(lastSyncedFolders, result.docChanges);
+    assert.equal(lastSyncedFolders.get("sp1"), "/prev");
+
+    const retryPins = readDocPins(server.doc);
+    const retry = reconcileLockedFolders({
+      docLockedFolders: retryPins.lockedFolders,
+      sharedPinned,
+      sharedLocations,
+      lastSyncedFolders,
+      spaceIds,
+    });
+    assert.deepEqual(retry.docChanges, [{ id: "sp1", lockedFolder: "/local" }]);
+  });
+
+  it("two desktops with different local folders converge on one doc value and stop writing", async () => {
+    const server = createDocServer({
+      spaces: [{ id: "sp1", name: "alpha", folder: "/tmp", tabs: [], "spaces-plus": { pinned: true } }],
+    });
+    const desktopA = {
+      sharedPinned: new Set(["sp1"]),
+      sharedLocations: { sp1: "/a" },
+      lastSyncedFolders: new Map([["sp1", "/a"]]),
+    };
+    const desktopB = {
+      sharedPinned: new Set(["sp1"]),
+      sharedLocations: { sp1: "/b" },
+      lastSyncedFolders: new Map([["sp1", "/b"]]),
+    };
+    const writeCounts = [];
+    for (let round = 0; round < 12; round++) {
+      const desk = round % 2 === 0 ? desktopA : desktopB;
+      const pins = readDocPins(server.doc);
+      const pinResult = reconcilePins({
+        docPinned: pins.pinned,
+        docExplicit: pins.explicit,
+        sharedPinned: desk.sharedPinned,
+        lastSyncedPinned: new Set(["sp1"]),
+        spaceIds,
+      });
+      assert.deepEqual(pinResult.docChanges, []);
+      const folderResult = reconcileLockedFolders({
+        docLockedFolders: pins.lockedFolders,
+        sharedPinned: pinResult.sharedPinned,
+        sharedLocations: desk.sharedLocations,
+        lastSyncedFolders: desk.lastSyncedFolders,
+        spaceIds,
+      });
+      desk.lastSyncedFolders = folderResult.nextLastSyncedFolders;
+      if (folderResult.sharedChanged) desk.sharedLocations = folderResult.sharedLocations;
+      const changes = mergeDocChanges(pinResult.docChanges, folderResult.docChanges);
+      if (changes.length) {
+        const written = await writeDocPinsCas(server.rpc, changes);
+        assert.equal(written.ok, true);
+        if (written?.ok) {
+          desk.lastSyncedFolders = applyCommittedFolderChanges(desk.lastSyncedFolders, folderResult.docChanges);
+        }
+      }
+      writeCounts.push(server.calls.set);
+    }
+    const finalFolder = server.doc.spaces[0]["spaces-plus"].locked_folder;
+    assert.equal(desktopA.sharedLocations.sp1, finalFolder);
+    assert.equal(desktopB.sharedLocations.sp1, finalFolder);
+    assert.ok(server.calls.set <= 2);
+    assert.equal(writeCounts.at(-1), writeCounts.at(-4));
+    assert.equal(writeCounts.at(-1), writeCounts.at(-8));
+  });
+
+  it("unpin then re-pin elsewhere between polls pushes the new folder without carrying pinned", async () => {
+    const server = createDocServer({
+      spaces: [
+        {
+          id: "sp1",
+          "spaces-plus": { pinned: true, locked_folder: "/old", keep: "yes" },
+        },
+      ],
+    });
+    const sharedPinned = new Set(["sp1"]);
+    const sharedLocations = { sp1: "/new" };
+    const lastSyncedFolders = new Map([["sp1", "/old"]]);
+    const pins = readDocPins(server.doc);
+    const pinResult = reconcilePins({
+      docPinned: pins.pinned,
+      docExplicit: pins.explicit,
+      sharedPinned,
+      lastSyncedPinned: new Set(["sp1"]),
+      spaceIds,
+    });
+    assert.deepEqual(pinResult.docChanges, []);
+    const folderResult = reconcileLockedFolders({
+      docLockedFolders: pins.lockedFolders,
+      sharedPinned: pinResult.sharedPinned,
+      sharedLocations,
+      lastSyncedFolders,
+      spaceIds,
+    });
+    assert.deepEqual(folderResult.docChanges, [{ id: "sp1", lockedFolder: "/new" }]);
+    assert.equal(Object.prototype.hasOwnProperty.call(folderResult.docChanges[0], "pinned"), false);
+    const written = await writeDocPinsCas(server.rpc, folderResult.docChanges);
+    assert.equal(written.ok, true);
+    assert.equal(server.calls.set, 1);
+    assert.equal(server.doc.spaces[0]["spaces-plus"].pinned, true);
+    assert.equal(server.doc.spaces[0]["spaces-plus"].locked_folder, "/new");
+    assert.equal(server.doc.spaces[0]["spaces-plus"].keep, "yes");
+  });
+
+  it("maps remote machine-qualified ids to raw document ids", () => {
+    const machine = "laptop";
+    const pins = readDocPins({
+      spaces: [{ id: "sp123", "spaces-plus": { pinned: true, locked_folder: "/remote" } }],
+    });
+    assert.equal(pins.lockedFolders.get("sp123"), "/remote");
+    const docLockedFolders = new Map();
+    for (const [rawId, folder] of pins.lockedFolders) {
+      docLockedFolders.set(toSharedId(rawId, machine), folder);
+    }
+    const adopted = reconcileLockedFolders({
+      docLockedFolders,
+      sharedPinned: new Set(["laptop/sp123"]),
+      sharedLocations: {},
+      lastSyncedFolders: new Map(),
+      spaceIds: new Set(["laptop/sp123"]),
+    });
+    assert.equal(adopted.sharedChanged, true);
+    assert.deepEqual(adopted.sharedLocations, { "laptop/sp123": "/remote" });
+
+    const pushed = reconcileLockedFolders({
+      docLockedFolders: new Map(),
+      sharedPinned: new Set(["laptop/sp123"]),
+      sharedLocations: { "laptop/sp123": "/new" },
+      lastSyncedFolders: new Map([["laptop/sp123", "/new"]]),
+      spaceIds: new Set(["laptop/sp123"]),
+    });
+    assert.deepEqual(pushed.docChanges, [{ id: "laptop/sp123", lockedFolder: "/new" }]);
+    const raw = pushed.docChanges.map((change) => ({
+      id: toDocId(change.id, machine),
+      lockedFolder: change.lockedFolder,
+    }));
+    assert.deepEqual(raw, [{ id: "sp123", lockedFolder: "/new" }]);
+  });
+
+  it("degrades cleanly on malformed inputs without throwing", () => {
+    assert.doesNotThrow(() =>
+      reconcileLockedFolders({
+        docLockedFolders: "bad",
+        sharedPinned: "bad",
+        sharedLocations: null,
+        lastSyncedFolders: 42,
+        spaceIds: null,
+      }),
+    );
+    const result = reconcileLockedFolders({
+      docLockedFolders: { sp1: 42, sp2: "" },
+      sharedPinned: new Set(["sp1"]),
+      sharedLocations: { sp1: 7 },
+      lastSyncedFolders: null,
+      spaceIds: new Set(["sp1"]),
+    });
+    assert.deepEqual(result.docChanges, []);
+    assert.equal(result.sharedChanged, false);
+    assert.deepEqual(result.sharedLocations, { sp1: 7 });
+    assert.deepEqual([...result.nextLastSyncedFolders], []);
+  });
+});
+
+describe("folder baselines and merged changes", () => {
+  it("applyCommittedFolderChanges updates only folder entries", () => {
+    const base = new Map([["sp1", "/old"], ["sp2", "/keep"]]);
+    const next = applyCommittedFolderChanges(base, [
+      { id: "sp1", pinned: false },
+      { id: "sp2", lockedFolder: null },
+      { id: "sp3", lockedFolder: "/new" },
+      { id: "sp1", lockedFolder: "/changed" },
+    ]);
+    assert.notEqual(next, base);
+    assert.deepEqual([...base], [["sp1", "/old"], ["sp2", "/keep"]]);
+    assert.deepEqual([...next], [["sp1", "/changed"], ["sp3", "/new"]]);
+  });
+
+  it("mergeDocChanges combines pin and folder changes for the same id", () => {
+    const merged = mergeDocChanges(
+      [{ id: "sp1", pinned: true }, { id: "sp2", pinned: false }],
+      [{ id: "sp1", lockedFolder: "/x" }, { id: "sp2", lockedFolder: null }],
+    );
+    assert.deepEqual(merged, [
+      { id: "sp1", pinned: true, lockedFolder: "/x" },
+      { id: "sp2", pinned: false, lockedFolder: null },
+    ]);
+  });
+});
+
 describe("writeDocPinsCas", () => {
   it("retries on conflict and succeeds on the bumped version", async () => {
     const server = createDocServer(
@@ -711,5 +1210,99 @@ describe("writeDocPinsCas", () => {
       assert.equal(result.changed, true);
       assert.equal(server.doc.spaces[0]["spaces-plus"].pinned, true);
     }
+  });
+
+  it("re-applies a folder-only change on the new doc after a conflict", async () => {
+    const server = createDocServer(
+      {
+        spaces: [
+          {
+            id: "sp1",
+            name: "one",
+            folder: "/tmp",
+            tabs: [],
+            "spaces-plus": { pinned: true, locked_folder: "/old", keep: 1 },
+          },
+        ],
+      },
+      {
+        conflicts: 1,
+        onConflict: ({ doc }) => {
+          doc.spaces[0].tabs.push({ id: "external", root: { type: "row", children: [] } });
+          doc.spaces[0]["spaces-plus"].locked_folder = "/external";
+        },
+      },
+    );
+    const result = await writeDocPinsCas(server.rpc, [{ id: "sp1", lockedFolder: "/new" }]);
+    assert.equal(result.ok, true);
+    assert.equal(result.changed, true);
+    assert.equal(result.attempts, 2);
+    assert.equal(server.calls.get, 2);
+    assert.equal(server.calls.set, 2);
+    assert.equal(server.doc.spaces[0]["spaces-plus"].pinned, true);
+    assert.equal(server.doc.spaces[0]["spaces-plus"].locked_folder, "/new");
+    assert.equal(server.doc.spaces[0]["spaces-plus"].keep, 1);
+    assert.equal(server.doc.spaces[0].tabs.length, 1);
+  });
+
+  it("a folder-only change re-applied after a conflict does not undo an unpin", async () => {
+    const server = createDocServer(
+      {
+        spaces: [
+          {
+            id: "sp1",
+            name: "one",
+            folder: "/tmp",
+            tabs: [],
+            "spaces-plus": { pinned: true, locked_folder: "/old", keep: 1 },
+          },
+        ],
+      },
+      {
+        conflicts: 1,
+        onConflict: ({ doc }) => {
+          doc.spaces[0]["spaces-plus"].pinned = false;
+          delete doc.spaces[0]["spaces-plus"].locked_folder;
+        },
+      },
+    );
+    const result = await writeDocPinsCas(server.rpc, [{ id: "sp1", lockedFolder: "/new" }]);
+    assert.equal(result.ok, true);
+    assert.equal(result.changed, false);
+    assert.equal(result.attempts, 2);
+    assert.equal(server.calls.set, 1);
+    assert.equal(server.doc.spaces[0]["spaces-plus"].pinned, false);
+    assert.equal("locked_folder" in server.doc.spaces[0]["spaces-plus"], false);
+  });
+
+  it("does not call doc.set when the locked folder already matches", async () => {
+    const server = createDocServer({
+      spaces: [
+        { id: "sp1", "spaces-plus": { pinned: true, locked_folder: "/same", keep: 1 } },
+      ],
+    });
+    const result = await writeDocPinsCas(server.rpc, [{ id: "sp1", lockedFolder: "/same" }]);
+    assert.equal(result.ok, true);
+    assert.equal(result.changed, false);
+    assert.equal(result.attempts, 1);
+    assert.equal(server.calls.set, 0);
+  });
+
+  it("writes merged pin and folder changes for one space in a single doc.set", async () => {
+    const server = createDocServer({
+      spaces: [{ id: "sp1", name: "one", folder: "/tmp", tabs: [], "spaces-plus": { pinned: false } }],
+    });
+    const changes = mergeDocChanges(
+      [{ id: "sp1", pinned: true }],
+      [{ id: "sp1", lockedFolder: "/folder" }],
+    );
+    const result = await writeDocPinsCas(server.rpc, changes);
+    assert.equal(result.ok, true);
+    assert.equal(result.changed, true);
+    assert.equal(server.calls.set, 1);
+    assert.deepEqual(server.doc.spaces[0]["spaces-plus"], {
+      pinned: true,
+      locked_folder: "/folder",
+    });
   });
 });

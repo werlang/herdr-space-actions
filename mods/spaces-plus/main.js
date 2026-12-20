@@ -10,7 +10,17 @@ import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { spaces, machines, panes, run, openOverlay, closeOverlay, props, exec, hc, theme, shared, setShared, watchFolder, window, layout, nextCommand, appHome, readTextFile } from "herdr";
 import { matchingSpaces } from "./search.js";
 import { createActivityTracker } from "./activity.js";
-import { readDocPins, reconcilePins, writeDocPinsCas, applyCommittedDocChanges, toDocId, toSharedId } from "./pin-sync.js";
+import {
+  readDocPins,
+  reconcilePins,
+  reconcileLockedFolders,
+  writeDocPinsCas,
+  applyCommittedDocChanges,
+  applyCommittedFolderChanges,
+  mergeDocChanges,
+  toDocId,
+  toSharedId,
+} from "./pin-sync.js";
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -178,7 +188,7 @@ export default class Spaces extends View {
     this.handle = cx.focus_handle();
     this.machines = [];
     this.pendingPins = new Set();
-    this.pinState = new Map(); // machine -> { busy, rerun, lastSynced: Set<string> }
+    this.pinState = new Map(); // machine -> { busy, rerun, lastSynced: Set<string>, lastSyncedFolders: Map<string, string> }
     this.pinSharedSeen = JSON.stringify(shared("spaces.pinned") ?? []);
     /** @type {Record<string, boolean>} which OPTIONAL_MODS are installed */
     this.mods = {};
@@ -335,7 +345,12 @@ export default class Spaces extends View {
       const owned = (shared("spaces.pinned") ?? []).filter(
         (id) => machineSpaceIds.has(id) || machineOwnsId(id, machine),
       );
-      state = { busy: false, rerun: false, lastSynced: new Set(owned) };
+      const lastSyncedFolders = new Map();
+      for (const [id, folder] of Object.entries(shared("spaces.pinned_locations") ?? {})) {
+        if (!(machineSpaceIds.has(id) || machineOwnsId(id, machine))) continue;
+        if (typeof folder === "string" && folder.trim() !== "") lastSyncedFolders.set(id, folder);
+      }
+      state = { busy: false, rerun: false, lastSynced: new Set(owned), lastSyncedFolders };
       this.pinState.set(key, state);
     }
     if (state.busy) {
@@ -359,11 +374,11 @@ export default class Spaces extends View {
   }
 
   /**
-   * One synchronization round for a machine: read the doc, reconcile against
-   * shared pins, write shared/location/placeholder updates, then CAS any doc
-   * pin changes.
+   * One synchronization round for a machine: read the doc, reconcile pins and
+   * locked folders against shared state, write shared location/placeholder
+   * updates, then CAS any doc changes (pins and folders merged by id).
    * @param {string | null} machine
-   * @param {{ lastSynced: Set<string> }} state
+   * @param {{ lastSynced: Set<string>, lastSyncedFolders: Map<string, string> }} state
    * @param {object} cx
    */
   async runPinSync(machine, state, cx) {
@@ -373,7 +388,11 @@ export default class Spaces extends View {
     );
     if (!response || response.error || !response.result) return;
     const doc = response.result.value ?? null;
-    const { pinned: rawPinned, explicit: rawExplicit } = readDocPins(doc);
+    const {
+      pinned: rawPinned,
+      explicit: rawExplicit,
+      lockedFolders: rawLockedFolders,
+    } = readDocPins(doc);
     const machineSpaces = spaces().filter((space) => (space.machine ?? null) === machine);
     const spaceIds = new Set(machineSpaces.map((space) => space.id));
     // Remote space ids are normally machine-qualified; tolerate older/raw ids too.
@@ -387,6 +406,8 @@ export default class Spaces extends View {
     };
     const docPinned = new Set([...rawPinned].map(sharedIdOf));
     const docExplicit = new Set([...rawExplicit].map(sharedIdOf));
+    const docLockedFolders = new Map();
+    for (const [rawId, folder] of rawLockedFolders) docLockedFolders.set(sharedIdOf(rawId), folder);
     const allShared = new Set(shared("spaces.pinned") ?? []);
     const sharedPinned = new Set(
       [...allShared].filter((id) => spaceIds.has(id) || machineOwnsId(id, machine)),
@@ -399,6 +420,12 @@ export default class Spaces extends View {
       spaceIds,
     });
     state.lastSynced = new Set(result.nextLastSyncedPinned);
+
+    const ps = panes();
+    let locs = { ...(shared("spaces.pinned_locations") ?? {}) };
+    let locsChanged = false;
+    let added = [];
+    let removed = [];
     if (result.sharedChanged) {
       const nextAll = new Set(shared("spaces.pinned") ?? []);
       for (const id of [...nextAll]) {
@@ -408,18 +435,23 @@ export default class Spaces extends View {
       const nextList = [...nextAll];
       setShared("spaces.pinned", nextList);
       this.pinSharedSeen = JSON.stringify(nextList);
-      const locs = { ...(shared("spaces.pinned_locations") ?? {}) };
-      let locsChanged = false;
-      const added = [...result.sharedPinned].filter((id) => !sharedPinned.has(id));
-      const removed = [...sharedPinned].filter((id) => !result.sharedPinned.has(id));
+      added = [...result.sharedPinned].filter((id) => !sharedPinned.has(id));
+      removed = [...sharedPinned].filter((id) => !result.sharedPinned.has(id));
       for (const id of removed) {
         if (id in locs) {
           delete locs[id];
           locsChanged = true;
         }
       }
-      const ps = panes();
       for (const id of added) {
+        const docFolder = docLockedFolders.get(id);
+        if (docFolder) {
+          if (locs[id] !== docFolder) {
+            locs[id] = docFolder;
+            locsChanged = true;
+          }
+          continue;
+        }
         if (locs[id]) continue;
         const space = machineSpaces.find((candidate) => candidate.id === id);
         const loc = space ? place(space, ps) : undefined;
@@ -428,19 +460,40 @@ export default class Spaces extends View {
           locsChanged = true;
         }
       }
-      if (locsChanged) setShared("spaces.pinned_locations", locs);
+    }
+    const folderResult = reconcileLockedFolders({
+      docLockedFolders,
+      sharedPinned: result.sharedPinned,
+      sharedLocations: locs,
+      lastSyncedFolders: state.lastSyncedFolders,
+      spaceIds,
+    });
+    state.lastSyncedFolders = folderResult.nextLastSyncedFolders;
+    if (folderResult.sharedChanged) {
+      locs = folderResult.sharedLocations;
+      locsChanged = true;
+    }
+    if (locsChanged) setShared("spaces.pinned_locations", locs);
+    if (result.sharedChanged) {
       if (removed.length) this.closeUnpinnedPinTabs(removed, ps);
       if (added.length) this.ensurePinTabs();
-      cx.notify();
     }
-    if (result.docChanges.length) {
-      const rawChanges = result.docChanges.map((change) => ({
-        id: docIdOf(change.id),
-        pinned: change.pinned,
-      }));
+    if (result.sharedChanged || locsChanged) cx.notify();
+
+    const mergedChanges = mergeDocChanges(result.docChanges, folderResult.docChanges);
+    if (mergedChanges.length) {
+      const rawChanges = mergedChanges.map((change) => {
+        const raw = { id: docIdOf(change.id) };
+        if (typeof change.pinned === "boolean") raw.pinned = change.pinned;
+        if (Object.prototype.hasOwnProperty.call(change, "lockedFolder")) {
+          raw.lockedFolder = change.lockedFolder;
+        }
+        return raw;
+      });
       const written = await writeDocPinsCas((req) => this.hcRpc(req, machine), rawChanges);
       if (written?.ok) {
         state.lastSynced = applyCommittedDocChanges(state.lastSynced, result.docChanges);
+        state.lastSyncedFolders = applyCommittedFolderChanges(state.lastSyncedFolders, folderResult.docChanges);
       }
     }
   }
