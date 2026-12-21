@@ -192,21 +192,28 @@ export default class Spaces extends View {
     this.pinSharedSeen = JSON.stringify(shared("spaces.pinned") ?? []);
     /** @type {Record<string, boolean>} which OPTIONAL_MODS are installed */
     this.mods = {};
+    this._tabsRefMounted = mounted(layout(), "tabs-ref");
+    this._tabsRefCheckedAt = Date.now();
     this.probeMods(cx);
-    cx.timer.every(5000, (cx) => this.probeMods(cx));
+    cx.timer.every(60000, (cx) => {
+      if (!window()?.visible) return;
+      this._tabsRefMounted = mounted(layout(), "tabs-ref");
+      this._tabsRefCheckedAt = Date.now();
+      this.probeMods(cx);
+    });
     this.reconnecting = readJSON("machines.reconnecting", {}, isObject);
     for (const state of Object.values(this.reconnecting)) state.busy = false;
     this.folded = new Set(readJSON("machines.folded", [], Array.isArray));
     this.activity = createActivityTracker(readJSON("spaces.activity", {}, isObject));
     this.trackActivity(spaces(), panes(), Date.now());
     this.refreshMachines(cx);
-    cx.timer.every(15000, cx => this.refreshMachines(cx));
+    cx.timer.every(30000, (cx) => { if (window()?.visible) this.refreshMachines(cx); });
     // `git status` walks the whole tree, on another machine a process there:
     // only when its answer could have changed (see `due`).
-    cx.timer.every(250, (cx) => this.checkNew(cx));
+    cx.timer.every(1000, (cx) => { if (window()?.visible) this.checkNew(cx); });
     cx.timer.after(100, () => this.ensurePinTabs());
     cx.timer.after(200, (cx) => this.syncPins(cx));
-    cx.timer.every(2000, (cx) => this.syncPins(cx));
+    cx.timer.every(20000, (cx) => { if (window()?.visible) this.syncPins(cx); });
     // A mod command instead of Herdr's built-in tab.new, so a pinned space
     // starts its terminals where it is pinned, not where the space was made.
     // Opening the New tab screen is `tabs-ref.newTab` in herdr-tab-actions;
@@ -268,7 +275,11 @@ export default class Spaces extends View {
     // `tabs-ref` owns the active space's tab bar, including creating and
     // hiding its placeholder. Keep this loop as the fallback for background
     // pinned spaces and for layouts that do not mount herdr-tab-actions.
-    const tabsRef = mounted(layout(), "tabs-ref");
+    if (Date.now() - (this._tabsRefCheckedAt ?? 0) > 30000) {
+      this._tabsRefMounted = mounted(layout(), "tabs-ref");
+      this._tabsRefCheckedAt = Date.now();
+    }
+    const tabsRef = this._tabsRefMounted;
     for (const p of sp) {
       if (!pinnedIds.has(p.id)) {
         this.pendingPins.delete(p.id);
@@ -545,7 +556,7 @@ export default class Spaces extends View {
       if (ready && this.ready[m.name] === false) for (const k of keys) if (JSON.parse(k)[0] === m.name) due.add(k);
       this.ready[m.name] = ready;
     }
-    if (window().active) {
+    if (window()?.visible && window()?.active) {
       for (const k of keys) {
         const asks = this.git[k] || this.unsure.has(k);
         if (asks && !this.folded.has(JSON.parse(k)[0]) && now - (this.checked[k] ?? 0) > FALLBACK) due.add(k);
@@ -562,8 +573,16 @@ export default class Spaces extends View {
 
   refreshMachines(cx) {
     cx.spawn(async cx => {
-      try { const r = await hc(["machine", "ls", "--json"]); if (r.code === 0) this.machines = (JSON.parse(r.stdout).machines ?? []).filter((m) => !m.temporary); } catch {}
-      cx.notify();
+      try {
+        const r = await hc(["machine", "ls", "--json"]);
+        if (r.code === 0) {
+          const next = (JSON.parse(r.stdout).machines ?? []).filter((m) => !m.temporary);
+          if (JSON.stringify(next) !== JSON.stringify(this.machines)) {
+            this.machines = next;
+            cx.notify();
+          }
+        }
+      } catch {}
     });
   }
 
