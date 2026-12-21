@@ -101,7 +101,8 @@ function newTerminalFolder(s, ps) {
 }
 // Changes made outside Herdr (an editor's save, a commit in another app): looked
 // for this often, in repos the list shows, while the window is in front.
-const FALLBACK = 60000;
+const FALLBACK_WATCHED = 300000;
+const FALLBACK_UNWATCHED = 120000;
 
 // How the list is ordered. Manual keeps Herdr's own space order (and dragging);
 // every other mode sorts the rows without touching the model, so the order can
@@ -164,6 +165,7 @@ export default class Spaces extends View {
   init(_props, cx) {
     if (props()?.sortMenu) return;
     this.git = {}; // where() -> { name, branch, ahead, behind, repo, linked }, null: not a repo
+    this.gitMeta = {}; // where() -> { repo, name, linked }
     this.checked = {}; // where() -> when it was last looked at
     this.unsure = new Set(); // where()s git couldn't answer for (a machine away)
     this.pending = new Set(); // where()s to look at next
@@ -559,7 +561,11 @@ export default class Spaces extends View {
     if (window()?.visible && window()?.active) {
       for (const k of keys) {
         const asks = this.git[k] || this.unsure.has(k);
-        if (asks && !this.folded.has(JSON.parse(k)[0]) && now - (this.checked[k] ?? 0) > FALLBACK) due.add(k);
+        if (!asks || this.folded.has(JSON.parse(k)[0])) continue;
+        const repoKey = this.git[k]?.repo ? JSON.parse(this.git[k].repo) : null;
+        const watched = repoKey && !repoKey[0] && this.watching.has(repoKey[1]);
+        const fallback = watched ? FALLBACK_WATCHED : FALLBACK_UNWATCHED;
+        if (now - (this.checked[k] ?? 0) > fallback) due.add(k);
       }
     }
     return due;
@@ -666,23 +672,34 @@ export default class Spaces extends View {
       if (r.code !== 0) {
         // Only git's own "no" is remembered as no repo; anything else is asked again.
         if (!/not a git repository/i.test(r.stderr)) this.unsure.add(key);
+        delete this.gitMeta[key];
         this.git[key] = null;
         return;
       }
-      // The repo's own .git folder names it; a worktree's top differs from it.
-      const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd, on });
-      const common = await exec("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], { cwd, on });
-      if (top.code !== 0 || common.code !== 0) {
-        this.unsure.add(key);
-        this.git[key] ??= null;
-        return;
+      let meta = this.gitMeta[key];
+      if (!meta) {
+        // The repo's own .git folder names it; a worktree's top differs from it.
+        const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd, on });
+        const common = await exec("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], { cwd, on });
+        if (top.code !== 0 || common.code !== 0) {
+          this.unsure.add(key);
+          this.git[key] ??= null;
+          return;
+        }
+        const rawRepo = common.stdout.trim();
+        const name = rawRepo.endsWith("/.git") ? base(rawRepo.slice(0, -5)) : base(rawRepo).replace(/\.git$/, "");
+        meta = {
+          rawRepo,
+          name,
+          repo: JSON.stringify([on, rawRepo]),
+          linked: rawRepo !== `${top.stdout.trim()}/.git`,
+        };
+        this.gitMeta[key] = meta;
       }
-      const repo = common.stdout.trim();
-      const name = repo.endsWith("/.git") ? base(repo.slice(0, -5)) : base(repo).replace(/\.git$/, "");
       const info = {
-        name, branch: null, ahead: 0, behind: 0,
+        name: meta.name, branch: null, ahead: 0, behind: 0,
         conflicts: 0, staged: 0, unstaged: 0, untracked: 0,
-        repo: JSON.stringify([on, repo]), linked: repo !== `${top.stdout.trim()}/.git`,
+        repo: meta.repo, linked: meta.linked,
       };
       for (const line of r.stdout.split("\n")) {
         if (line.startsWith("# branch.head ")) info.branch = line.slice(14);
@@ -700,7 +717,7 @@ export default class Spaces extends View {
         }
       }
       this.git[key] = info;
-      if (!on) this.watch(repo, cx);
+      if (!on) this.watch(meta.rawRepo, cx);
     } catch {
       // Couldn't ask (the machine is away): keep what it showed, look again later.
       this.git[key] ??= null;
