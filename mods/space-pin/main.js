@@ -60,6 +60,7 @@ export default class SpacePin extends View {
    * the visible one, so the visible placeholder never kept it.
    */
   isViewVisible() {
+    if (!window()?.visible) return false;
     const mine = props()?.space;
     // The 50ms timer asks this in every hidden copy too. focused() is small,
     // while spaces() and panes() copy Herdr's whole state: rule those out first.
@@ -103,6 +104,30 @@ export default class SpacePin extends View {
   }
 
   /**
+   * Short-lived 50ms retry loop active only while a focus request is armed
+   * and this copy is visible without focus. Stops as soon as focus lands or
+   * the window expires.
+   */
+  startFocusRetry(cx) {
+    if (this.focusRetryActive) return;
+    this.focusRetryActive = true;
+    const step = (stepCx) => {
+      if (Date.now() > this.focusUntil || !this.isViewVisible() || this.hasDialog()) {
+        this.focusRetryActive = false;
+        return;
+      }
+      if (this.handle?.is_focused()) {
+        this.focusUntil = 0;
+        this.focusRetryActive = false;
+        return;
+      }
+      this.takeFocus();
+      stepCx.timer.after(50, step);
+    };
+    cx.timer.after(50, step);
+  }
+
+  /**
    * Moves the keyboard to this placeholder. Called only from the timer while
    * armed, never from render.
    */
@@ -116,6 +141,7 @@ export default class SpacePin extends View {
   init(_props, cx) {
     this.handle = cx.focus_handle();
     this.focusUntil = 0;
+    this.focusRetryActive = false;
     this.wasVisible = false;
     this.focusRequest = shared(FOCUS_REQUEST);
 
@@ -139,18 +165,23 @@ export default class SpacePin extends View {
     // Focus is only *requested* on events: this copy coming on screen, or a
     // `shared("space-pin.focus")` stamp from tabs-ref (cmd+t, also when the
     // placeholder is already selected). Each request opens a short window in
-    // which the timer retries until `is_focused()`; outside it, it does nothing.
-    cx.timer.every(50, () => {
+    // which `startFocusRetry` retries until `is_focused()`; outside it, the
+    // slow 500ms watcher skips hidden windows and idle copies.
+    cx.timer.every(500, (timerCx) => {
+      if (!window()?.visible) {
+        this.wasVisible = false;
+        this.focusUntil = 0;
+        return;
+      }
       const visible = this.isViewVisible();
       const request = shared(FOCUS_REQUEST);
-      if (visible && (!this.wasVisible || request !== this.focusRequest)) this.armFocus();
+      if (visible && (!this.wasVisible || request !== this.focusRequest)) {
+        this.armFocus();
+        this.startFocusRetry(timerCx);
+      }
       this.wasVisible = visible;
       this.focusRequest = request;
-      if (!visible) { this.focusUntil = 0; return; }
-      if (Date.now() > this.focusUntil) return;
-      if (this.hasDialog()) return;
-      if (this.handle?.is_focused()) { this.focusUntil = 0; return; }
-      this.takeFocus();
+      if (!visible) this.focusUntil = 0;
     });
 
     const space = spaces().find((s) => s.id === props()?.space) ?? spaces().find((s) => s.active);
