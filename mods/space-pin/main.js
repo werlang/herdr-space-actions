@@ -139,10 +139,12 @@ export default class SpacePin extends View {
   }
 
   init(_props, cx) {
+    this._cx = cx;
     this.handle = cx.focus_handle();
     this.focusUntil = 0;
     this.focusRetryActive = false;
     this.wasVisible = false;
+    this.lastRenderAt = 0;
     this.focusRequest = shared(FOCUS_REQUEST);
 
     // Herdr sends "focus" on pane.go onto this copy and when a popup over it
@@ -159,30 +161,9 @@ export default class SpacePin extends View {
       }
     });
 
-    // Focus is taken here, from a timer (never in render/layout, where
-    // FocusHandle.focus() makes Herdr show "This view could not be re-rendered").
-    //
-    // Focus is only *requested* on events: this copy coming on screen, or a
-    // `shared("space-pin.focus")` stamp from tabs-ref (cmd+t, also when the
-    // placeholder is already selected). Each request opens a short window in
-    // which `startFocusRetry` retries until `is_focused()`; outside it, the
-    // slow 500ms watcher skips hidden windows and idle copies.
-    cx.timer.every(500, (timerCx) => {
-      if (!window()?.visible) {
-        this.wasVisible = false;
-        this.focusUntil = 0;
-        return;
-      }
-      const visible = this.isViewVisible();
-      const request = shared(FOCUS_REQUEST);
-      if (visible && (!this.wasVisible || request !== this.focusRequest)) {
-        this.armFocus();
-        this.startFocusRetry(timerCx);
-      }
-      this.wasVisible = visible;
-      this.focusRequest = request;
-      if (!visible) this.focusUntil = 0;
-    });
+    // Focus requests are triggered reactively from render() when Herdr paints
+    // this tab or updates `shared("space-pin.focus")`, then retried via a
+    // short-lived `startFocusRetry` timer — zero permanent polling timers.
 
     const space = spaces().find((s) => s.id === props()?.space) ?? spaces().find((s) => s.active);
     const where = space?.machine ?? "";
@@ -253,6 +234,19 @@ export default class SpacePin extends View {
   }
 
   render() {
+    const now = Date.now();
+    const request = shared(FOCUS_REQUEST);
+    const returnedFromHidden = this.lastRenderAt > 0 && now - this.lastRenderAt > 500;
+    this.lastRenderAt = now;
+    if (
+      window()?.visible &&
+      (!this.wasVisible || request !== this.focusRequest || (returnedFromHidden && !this.handle?.is_focused() && !this.hasDialog()))
+    ) {
+      this.wasVisible = true;
+      this.focusRequest = request;
+      this.armFocus();
+      if (this._cx) this.startFocusRetry(this._cx);
+    }
     const t = theme();
     const value = props() ?? {};
     const space = spaces().find((candidate) => candidate.id === value.space)
