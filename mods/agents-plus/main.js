@@ -133,8 +133,8 @@ export default class Agents extends View {
     this.termHeld = null;
     this.polling = false;
     this.pollTerms(cx);
-    cx.timer.every(3000, (cx) => this.pollTerms(cx));
-    cx.timer.every(30000, (cx) => cx.notify());
+    cx.timer.every(5000, (cx) => { if (window()?.visible) this.pollTerms(cx); });
+    cx.timer.every(30000, (cx) => { if (window()?.visible && (agents().length || this.termFacts.size)) cx.notify(); });
   }
 
   // Stamps agents whose state changed. Done and idle count as one: looking at a
