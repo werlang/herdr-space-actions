@@ -212,7 +212,7 @@ export default class Spaces extends View {
     cx.timer.every(30000, (cx) => { if (window()?.visible) this.refreshMachines(cx); });
     // `git status` walks the whole tree, on another machine a process there:
     // only when its answer could have changed (see `due`).
-    cx.timer.every(1000, (cx) => { if (window()?.visible) this.checkNew(cx); });
+    cx.timer.every(5000, (cx) => { if (window()?.visible) this.checkNew(cx); });
     cx.timer.after(100, () => this.ensurePinTabs());
     cx.timer.after(200, (cx) => this.syncPins(cx));
     cx.timer.every(20000, (cx) => { if (window()?.visible) this.syncPins(cx); });
